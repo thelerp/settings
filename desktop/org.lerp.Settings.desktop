@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Settings
+GenericName=System Settings
+Comment=Configure appearance, displays, devices, network, and system
+Exec=lerp-settings
+TryExec=lerp-settings
+Icon=org.gnome.Settings
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=settings;preferences;system;appearance;wallpaper;displays;network;wifi;bluetooth;lerp;
+StartupNotify=false
+StartupWMClass=org.lerp.Settings
