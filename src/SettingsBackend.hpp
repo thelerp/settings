@@ -71,6 +71,7 @@ struct MonitorInfo {
   int transform = 0;
   bool focused = false;
   QStringList availableModes;
+  std::vector<double> availableScales;
 };
 
 struct WallpaperItem {
@@ -131,6 +132,7 @@ public:
   QString hyprSocketPath() const;
   void hyprCommand(const QString& cmd);
   void hyprCommandThrottled(const QString& key, const QString& cmd);
+  void applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform);
   void refreshMonitors();
   const std::vector<MonitorInfo>& monitors() const noexcept { return m_monitors; }
 
@@ -229,6 +231,7 @@ private:
 
   mutable QString m_cachedHyprSocket;
   int m_monReqId = -1;
+  int m_monApplyReqId = -1;
   std::vector<MonitorInfo> m_monitors;
   BluetoothState m_btState;
   AudioSnapshot m_audioSnap;

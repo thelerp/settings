@@ -242,24 +242,21 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   // Configuration Group
   auto* cfgGroup = makeGroup(root, QStringLiteral("Configuration"));
 
+  auto currentMonitor = [be, selectedIdx]() -> const MonitorInfo* {
+    const auto& mons = be->monitors();
+    if (mons.empty()) return nullptr;
+    return &mons[static_cast<std::size_t>(std::clamp(*selectedIdx, 0, static_cast<int>(mons.size()) - 1))];
+  };
+
   auto resTargets = std::make_shared<std::vector<std::pair<int, int>>>();
   auto* resCombo = addComboRow(
       cfgGroup, QStringLiteral("Resolution"), {},
       {QStringLiteral("3840 × 2160 (Native)")}, 0,
-      [be, selectedIdx, resTargets](int idx) {
-        const auto& mons = be->monitors();
-        if (mons.empty() || idx < 0 || idx >= static_cast<int>(resTargets->size())) return;
-        const auto& m = mons[static_cast<std::size_t>(std::min(*selectedIdx, static_cast<int>(mons.size()) - 1))];
+      [be, currentMonitor, resTargets](int idx) {
+        const auto* m = currentMonitor();
+        if (!m || idx < 0 || idx >= static_cast<int>(resTargets->size())) return;
         const auto [rw, rh] = (*resTargets)[static_cast<std::size_t>(idx)];
-        be->hyprCommand(QStringLiteral("keyword monitor %1,%2x%3@%4,%5x%6,%7")
-                            .arg(m.name)
-                            .arg(rw)
-                            .arg(rh)
-                            .arg(m.refreshRate, 0, 'f', 2)
-                            .arg(m.x)
-                            .arg(m.y)
-                            .arg(m.scale, 0, 'f', 2));
-        be->refreshMonitors();
+        be->applyMonitorConfig(*m, rw, rh, m->refreshRate, m->scale, m->transform);
       },
       IconId::Monitor);
 
@@ -267,42 +264,25 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   auto* hzCombo = addComboRow(
       cfgGroup, QStringLiteral("Refresh rate"), {},
       {QStringLiteral("60 Hz")}, 0,
-      [be, selectedIdx, hzTargets](int idx) {
-        const auto& mons = be->monitors();
-        if (mons.empty() || idx < 0 || idx >= static_cast<int>(hzTargets->size())) return;
-        const auto& m = mons[static_cast<std::size_t>(std::min(*selectedIdx, static_cast<int>(mons.size()) - 1))];
-        be->hyprCommand(QStringLiteral("keyword monitor %1,%2x%3@%4,%5x%6,%7")
-                            .arg(m.name)
-                            .arg(m.width)
-                            .arg(m.height)
-                            .arg((*hzTargets)[static_cast<std::size_t>(idx)], 0, 'f', 2)
-                            .arg(m.x)
-                            .arg(m.y)
-                            .arg(m.scale, 0, 'f', 2));
-        be->refreshMonitors();
+      [be, currentMonitor, hzTargets](int idx) {
+        const auto* m = currentMonitor();
+        if (!m || idx < 0 || idx >= static_cast<int>(hzTargets->size())) return;
+        be->applyMonitorConfig(*m, m->width, m->height, (*hzTargets)[static_cast<std::size_t>(idx)], m->scale, m->transform);
       });
 
-  const std::vector<double> scaleVals = {1.0, 1.25, 1.5, 1.75, 2.0};
-  const std::vector<QString> scaleLabels = {
+  static const std::vector<double> kDefaultScales = {1.0, 1.25, 1.5, 1.75, 2.0};
+  auto scaleTargets = std::make_shared<std::vector<double>>(kDefaultScales);
+  const std::vector<QString> initialScaleLabels = {
       QStringLiteral("100%"), QStringLiteral("125%"), QStringLiteral("150%"),
       QStringLiteral("175%"), QStringLiteral("200%"),
   };
   auto* scaleCombo = addComboRow(
       cfgGroup, QStringLiteral("Display scale"), {},
-      scaleLabels, 0,
-      [be, selectedIdx, scaleVals](int idx) {
-        const auto& mons = be->monitors();
-        if (mons.empty() || idx < 0 || idx >= static_cast<int>(scaleVals.size())) return;
-        const auto& m = mons[static_cast<std::size_t>(std::min(*selectedIdx, static_cast<int>(mons.size()) - 1))];
-        be->hyprCommand(QStringLiteral("keyword monitor %1,%2x%3@%4,%5x%6,%7")
-                            .arg(m.name)
-                            .arg(m.width)
-                            .arg(m.height)
-                            .arg(m.refreshRate, 0, 'f', 2)
-                            .arg(m.x)
-                            .arg(m.y)
-                            .arg(scaleVals[static_cast<std::size_t>(idx)], 0, 'f', 2));
-        be->refreshMonitors();
+      initialScaleLabels, 0,
+      [be, currentMonitor, scaleTargets](int idx) {
+        const auto* m = currentMonitor();
+        if (!m || idx < 0 || idx >= static_cast<int>(scaleTargets->size())) return;
+        be->applyMonitorConfig(*m, m->width, m->height, m->refreshRate, (*scaleTargets)[static_cast<std::size_t>(idx)], m->transform);
       });
 
   // Brightness: native sysfs backlight OR external DDC/CI monitor
@@ -360,7 +340,7 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
       },
       QStringLiteral("Warm"), QStringLiteral("Neutral"), nightOn);
 
-  auto syncSelectedMonitor = [be, selectedIdx, footTitle, footSpec, resCombo, resTargets, hzCombo, hzTargets, scaleCombo, scaleVals]() {
+  auto syncSelectedMonitor = [be, selectedIdx, footTitle, footSpec, resCombo, resTargets, hzCombo, hzTargets, scaleCombo, scaleTargets]() {
     const auto& mons = be->monitors();
     if (mons.empty()) return;
     *selectedIdx = std::clamp(*selectedIdx, 0, static_cast<int>(mons.size()) - 1);
@@ -418,12 +398,42 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     hzCombo->setOptions(hzOpts);
     hzCombo->setSelectedIndex(bestHz);
 
+    scaleTargets->clear();
+    if (!sm.availableScales.empty()) {
+      static constexpr double kPreferred[] = {1.0, 1.2, 1.25, 1.3333334, 1.5, 1.6, 1.6666666, 1.75, 1.875, 2.0, 2.5, 3.0};
+      for (double pref : kPreferred) {
+        for (double avail : sm.availableScales) {
+          if (std::abs(avail - pref) < 0.005) {
+            scaleTargets->push_back(avail);
+            break;
+          }
+        }
+      }
+    }
+    if (scaleTargets->empty()) {
+      *scaleTargets = kDefaultScales;
+    }
+    if (sm.scale > 0.0) {
+      bool hasCur = false;
+      for (double s : *scaleTargets) {
+        if (std::abs(s - sm.scale) < 0.005) { hasCur = true; break; }
+      }
+      if (!hasCur) {
+        scaleTargets->push_back(sm.scale);
+        std::sort(scaleTargets->begin(), scaleTargets->end());
+      }
+    }
+    std::vector<QString> scaleOpts;
+    scaleOpts.reserve(scaleTargets->size());
     int best = 0;
     double bestDiff = 99.0;
-    for (int k = 0; k < static_cast<int>(scaleVals.size()); ++k) {
-      const double d = std::abs(scaleVals[static_cast<std::size_t>(k)] - sm.scale);
+    for (int k = 0; k < static_cast<int>(scaleTargets->size()); ++k) {
+      const double sv = (*scaleTargets)[static_cast<std::size_t>(k)];
+      scaleOpts.push_back(QStringLiteral("%1%").arg(static_cast<int>(std::lround(sv * 100.0))));
+      const double d = std::abs(sv - sm.scale);
       if (d < bestDiff) { bestDiff = d; best = k; }
     }
+    scaleCombo->setOptions(scaleOpts);
     scaleCombo->setSelectedIndex(best);
   };
 
@@ -463,16 +473,7 @@ void buildDisplayDetailPage(FlexItem* root, PageContext& ctx) {
   };
   addComboRow(g1, QStringLiteral("Rotation"), QStringLiteral("Rotate the desktop orientation on this output"),
               rots, std::clamp(m.transform, 0, 3), [be, m](int t) {
-                be->hyprCommand(QStringLiteral("keyword monitor %1,%2x%3@%4,%5x%6,%7,transform,%8")
-                                    .arg(m.name)
-                                    .arg(m.width)
-                                    .arg(m.height)
-                                    .arg(m.refreshRate, 0, 'f', 2)
-                                    .arg(m.x)
-                                    .arg(m.y)
-                                    .arg(m.scale, 0, 'f', 2)
-                                    .arg(t));
-                be->refreshMonitors();
+                be->applyMonitorConfig(m, m.width, m.height, m.refreshRate, m.scale, t);
               },
               IconId::Monitor);
 

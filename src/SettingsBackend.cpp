@@ -22,14 +22,18 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <unistd.h>
 #include <utility>
@@ -231,6 +235,11 @@ HyprlandRequest* SettingsBackend::hypr() {
     m_hypr = new HyprlandRequest(this);
     connect(m_hypr, &HyprlandRequest::finished, this,
             [this](int id, const QString& reply, bool ok) {
+              if (id == m_monApplyReqId) {
+                m_monApplyReqId = -1;
+                QTimer::singleShot(120, this, &SettingsBackend::refreshMonitors);
+                return;
+              }
               if (id != m_monReqId) return;
               m_monReqId = -1;
               if (!ok || reply.isEmpty()) return;
@@ -254,6 +263,10 @@ HyprlandRequest* SettingsBackend::hypr() {
                 for (const QJsonValue& mv : o.value(QStringLiteral("availableModes")).toArray()) {
                   const QString ms = mv.toString();
                   if (!ms.isEmpty()) m.availableModes.push_back(ms);
+                }
+                for (const QJsonValue& sv : o.value(QStringLiteral("availableScales")).toArray()) {
+                  const double sc = sv.toDouble(0.0);
+                  if (std::isfinite(sc) && sc > 0.0) m.availableScales.push_back(sc);
                 }
                 m_monitors.push_back(std::move(m));
               }
@@ -365,6 +378,68 @@ void SettingsBackend::hyprCommandThrottled(const QString& key, const QString& cm
     });
   }
   if (!m_hyprThrottleTimer->isActive()) m_hyprThrottleTimer->start();
+}
+
+void SettingsBackend::applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform) {
+  if (m.name.isEmpty()) return;
+
+  const auto luaEscape = [](QString s) {
+    s.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    s.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    return s;
+  };
+
+  const double effScale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
+  const QString modeStr = QStringLiteral("%1x%2@%3")
+                              .arg(width)
+                              .arg(height)
+                              .arg(refreshHz, 0, 'f', 2);
+  const QString posStr = QStringLiteral("%1x%2").arg(m.x).arg(m.y);
+  const QString scaleStr = QString::number(effScale, 'g', 7);
+
+  const QString luaCmd =
+      QStringLiteral("eval hl.monitor({ output = \"%1\", mode = \"%2\", position = \"%3\", scale = %4, transform = %5 })")
+          .arg(luaEscape(m.name), luaEscape(modeStr), luaEscape(posStr), scaleStr)
+          .arg(std::clamp(transform, 0, 7));
+
+  const QString sock = hyprSocketPath();
+  if (!sock.isEmpty()) {
+    m_monApplyReqId = hypr()->requestAsync(sock, luaCmd);
+  }
+
+  QString stateHome = qEnvironmentVariable("XDG_STATE_HOME");
+  if (stateHome.isEmpty()) stateHome = QDir::homePath() + QStringLiteral("/.local/state");
+  const QString stateDirPath = stateHome + QStringLiteral("/lerp");
+  QDir().mkpath(stateDirPath);
+  const QString dispPath = stateDirPath + QStringLiteral("/displays.json");
+
+  QJsonObject root;
+  {
+    QFile f(dispPath);
+    if (f.open(QIODevice::ReadOnly)) {
+      const QJsonDocument prev = QJsonDocument::fromJson(f.readAll());
+      if (prev.isObject()) root = prev.object();
+    }
+  }
+  if (!root.contains(QStringLiteral("primary"))) {
+    root.insert(QStringLiteral("primary"), QString());
+  }
+  QJsonObject modes = root.value(QStringLiteral("modes")).toObject();
+  modes.insert(m.name, modeStr);
+  root.insert(QStringLiteral("modes"), modes);
+
+  QJsonObject geometry = root.value(QStringLiteral("geometry")).toObject();
+  QJsonObject outGeom = geometry.value(m.name).toObject();
+  outGeom.insert(QStringLiteral("pos"), posStr);
+  outGeom.insert(QStringLiteral("scale"), effScale);
+  geometry.insert(m.name, outGeom);
+  root.insert(QStringLiteral("geometry"), geometry);
+
+  QSaveFile sf(dispPath);
+  if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    sf.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    sf.commit();
+  }
 }
 
 void SettingsBackend::refreshMonitors() {
