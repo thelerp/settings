@@ -1014,8 +1014,8 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
                 }
               });
   addNativeSliderRow(
-      g1, QStringLiteral("Corner radius"), {}, 6, 30, 2,
-      be->getInt(QStringLiteral("dock"), QStringLiteral("cornerRadius"), 18), QStringLiteral(" px"), 0,
+      g1, QStringLiteral("Corner radius"), {}, 6, 32, 2,
+      be->getInt(QStringLiteral("dock"), QStringLiteral("cornerRadius"), 26), QStringLiteral(" px"), 0,
       [be](double v) { be->set(QStringLiteral("dock"), QStringLiteral("cornerRadius"), static_cast<int>(std::lround(v))); });
 
   auto* g2 = makeGroup(root, QStringLiteral("Indicators & Behavior"));
