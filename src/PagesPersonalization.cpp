@@ -634,12 +634,11 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
                                                        const std::shared_ptr<QString>& curPtr, bool monoDefault,
                                                        std::function<void(const QString&)> onChosen) {
     auto* pill = new FlexItem(FlexDirection::Row);
-    pill->setBackground(ColorRole::SurfaceHigh, Tokens::Radius::Md);
-    pill->setHoverRole(ColorRole::SurfaceHighest);
+    pill->setBackground(ColorRole::Transparent, Tokens::Radius::Md);
+    pill->setHoverRole(ColorRole::HoverOverlay);
     pill->setPadding(Tokens::Space::None, Tokens::Space::Md);
     pill->setSpacing(Tokens::Space::Sm);
     pill->setAlign(FlexAlign::Center);
-    pill->setFixedWidth(210.0);
     pill->setFixedHeight(Tokens::ControlSize::Md);
 
     auto* valLbl = new Label();
@@ -647,19 +646,20 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
     valLbl->setFontSize(Tokens::Type::BodySm);
     valLbl->setColorRole(ColorRole::Text);
     valLbl->setElide(TextElide::Right);
-    pill->addChild(valLbl, 1.0);
+    pill->addChild(valLbl, 0.0);
 
     auto* chev = new Icon();
-    chev->setIcon(IconId::ChevUD);
-    chev->setSize(13.0);
-    chev->setColorRole(ColorRole::TextMuted);
+    chev->setIcon(IconId::ChevD);
+    chev->setSize(Tokens::Type::BodySm);
+    chev->setColorRole(ColorRole::TextSecondary);
     pill->addChild(chev, 0.0);
 
     pill->setOnClick([pill, valLbl, label, curPtr, monoDefault, openFontPicker, onChosen]() {
       openFontPicker(pill, label, *curPtr, monoDefault,
-                     [valLbl, curPtr, onChosen](const QString& picked) {
+                     [pill, valLbl, curPtr, onChosen](const QString& picked) {
                        *curPtr = picked;
                        valLbl->setText(picked);
+                       pill->markLayoutDirty();
                        if (onChosen) onChosen(picked);
                      });
     });
