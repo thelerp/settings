@@ -5,6 +5,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QQuickPaintedItem>
+#include <QTime>
+#include <QTimer>
 
 #include <algorithm>
 #include <cmath>
@@ -388,7 +390,7 @@ private:
 void buildAppearancePage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   const bool isDark = Theme::instance().isDark();
-  const QString curMode = be->getString(QStringLiteral("bar"), QStringLiteral("appearanceMode"),
+  const QString curMode = be->getString(QStringLiteral("appearance"), QStringLiteral("appearanceMode"),
                                         isDark ? QStringLiteral("dark") : QStringLiteral("light"));
 
   // Card 1: Interface Theme (Dark | Light | System) - native Card, in-place selection update
@@ -418,13 +420,15 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
     p.insert(QStringLiteral("appearanceMode"), m);
     bool nextDark = Theme::instance().isDark();
     if (m == QLatin1String("dark")) {
-      p.insert(QStringLiteral("darkMode"), true);
       nextDark = true;
     } else if (m == QLatin1String("light")) {
-      p.insert(QStringLiteral("darkMode"), false);
       nextDark = false;
+    } else if (m == QLatin1String("auto")) {
+      const int h = QTime::currentTime().hour();
+      nextDark = (h < 7 || h >= 19);
     }
-    be->patch(QStringLiteral("bar"), p);
+    p.insert(QStringLiteral("darkMode"), nextDark);
+    be->patch(QStringLiteral("appearance"), p);
     syncThemeCards(m, nextDark);
   };
 
@@ -464,17 +468,17 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
     const QString hex = accentHexForTheme(acc, Theme::instance().isDark());
     colorRow->setSubtitle(QString::fromLatin1(acc.name));
     if (key == QLatin1String("scarlet")) {
-      be->set(QStringLiteral("bar"), QStringLiteral("accent"), QString());
+      be->set(QStringLiteral("appearance"), QStringLiteral("accent"), QString());
       Theme::instance().clearAccentOverride();
     } else {
-      be->set(QStringLiteral("bar"), QStringLiteral("accent"), hex);
+      be->set(QStringLiteral("appearance"), QStringLiteral("accent"), hex);
     }
   });
   styleGroup->addRow(colorRow);
 
   QObject::connect(&Theme::instance(), &Theme::changed, ctx.pageScope, [be, syncThemeCards]() {
     const bool dark = Theme::instance().isDark();
-    const QString m = be->getString(QStringLiteral("bar"), QStringLiteral("appearanceMode"),
+    const QString m = be->getString(QStringLiteral("appearance"), QStringLiteral("appearanceMode"),
                                     dark ? QStringLiteral("dark") : QStringLiteral("light"));
     syncThemeCards(m, dark);
   });
@@ -759,34 +763,72 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
       be->getDouble(QStringLiteral("glass"), QStringLiteral("opacity"), 0.42) * 100.0));
 
   auto opacityPtr = std::make_shared<SliderRow*>(nullptr);
-  addSwitchRow(surfaceGroup, QStringLiteral("Translucent surfaces"),
-               QStringLiteral("Enable frosted translucency on the top bar and dock"),
-               glassOn,
-               [be, opacityPtr](bool on) {
-                 be->set(QStringLiteral("glass"), QStringLiteral("enabled"), on);
-                 if (*opacityPtr) {
-                   (*opacityPtr)->setEnabled(on);
-                   (*opacityPtr)->slider()->setEnabled(on);
-                 }
-               });
+  auto* glassSw = addSwitchRow(surfaceGroup, QStringLiteral("Translucent surfaces"),
+                               QStringLiteral("Enable frosted translucency on the top bar and dock"),
+                               glassOn,
+                               [be, opacityPtr](bool on) {
+                                 be->set(QStringLiteral("glass"), QStringLiteral("enabled"), on);
+                                 if (*opacityPtr) {
+                                   (*opacityPtr)->setEnabled(on);
+                                   (*opacityPtr)->slider()->setEnabled(on);
+                                 }
+                               });
+  auto* opacityDebounce = new QTimer(ctx.pageScope);
+  opacityDebounce->setSingleShot(true);
+  opacityDebounce->setInterval(120);
+  auto pendingOpacity = std::make_shared<double>(initialOpacityPct / 100.0);
+  auto opacityDirty = std::make_shared<bool>(false);
+  QObject::connect(opacityDebounce, &QTimer::timeout, ctx.pageScope, [be, pendingOpacity, opacityDirty]() {
+    if (!*opacityDirty) return;
+    *opacityDirty = false;
+    be->set(QStringLiteral("glass"), QStringLiteral("opacity"), *pendingOpacity);
+  });
+  QObject::connect(ctx.pageScope, &QObject::destroyed, be, [be, pendingOpacity, opacityDirty]() {
+    if (*opacityDirty) {
+      *opacityDirty = false;
+      be->set(QStringLiteral("glass"), QStringLiteral("opacity"), *pendingOpacity);
+    }
+  });
   *opacityPtr = addNativeSliderRow(
       surfaceGroup, QStringLiteral("Surface opacity"), {},
       15, 90, 5, std::clamp(initialOpacityPct, 15, 90), QStringLiteral("%"), 0,
-      [be](double v) { be->set(QStringLiteral("glass"), QStringLiteral("opacity"), std::round(v) / 100.0); },
+      [opacityDebounce, pendingOpacity, opacityDirty](double v) {
+        *pendingOpacity = std::round(v) / 100.0;
+        *opacityDirty = true;
+        opacityDebounce->start();
+      },
       IconId::None, glassOn);
 
-  addSwitchRow(surfaceGroup, QStringLiteral("High contrast"),
-               QStringLiteral("Maximum contrast neutrals with crisp high-visibility borders"),
-               be->getBool(QStringLiteral("bar"), QStringLiteral("highContrast"), false),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("highContrast"), on); },
-               IconId::Contrast);
-  addSwitchRow(surfaceGroup, QStringLiteral("Reduce motion"),
-               QStringLiteral("Minimize window and control transition animations"),
-               be->getBool(QStringLiteral("bar"), QStringLiteral("reduceMotion"), false),
-               [be](bool on) {
-                 be->set(QStringLiteral("bar"), QStringLiteral("reduceMotion"), on);
-                 Theme::instance().setReduceMotion(on);
-               });
+  auto* hcSw = addSwitchRow(surfaceGroup, QStringLiteral("High contrast"),
+                            QStringLiteral("Maximum contrast neutrals with crisp high-visibility borders"),
+                            be->getBool(QStringLiteral("appearance"), QStringLiteral("highContrast"), false),
+                            [be](bool on) { be->set(QStringLiteral("appearance"), QStringLiteral("highContrast"), on); },
+                            IconId::Contrast);
+  auto* rmSw = addSwitchRow(surfaceGroup, QStringLiteral("Reduce motion"),
+                            QStringLiteral("Minimize window and control transition animations"),
+                            be->getBool(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), false),
+                            [be](bool on) {
+                              be->set(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), on);
+                              Theme::instance().setReduceMotion(on);
+                            });
+
+  QObject::connect(be, &SettingsBackend::keyChanged, ctx.pageScope,
+                   [glassSw, opacityPtr, hcSw, rmSw](const QString& sec, const QString& key, const QVariant& val) {
+                     if (sec == QLatin1String("glass") && key == QLatin1String("enabled")) {
+                       const bool on = val.toBool();
+                       glassSw->setChecked(on);
+                       if (*opacityPtr) {
+                         (*opacityPtr)->setEnabled(on);
+                         (*opacityPtr)->slider()->setEnabled(on);
+                       }
+                     } else if (sec == QLatin1String("glass") && key == QLatin1String("opacity") && *opacityPtr) {
+                       (*opacityPtr)->setValue(std::clamp(static_cast<int>(std::lround(val.toDouble() * 100.0)), 15, 90));
+                     } else if ((sec == QLatin1String("appearance") || sec == QLatin1String("bar")) && key == QLatin1String("highContrast")) {
+                       hcSw->setChecked(val.toBool());
+                     } else if ((sec == QLatin1String("appearance") || sec == QLatin1String("bar")) && key == QLatin1String("reduceMotion")) {
+                       rmSw->setChecked(val.toBool());
+                     }
+                   });
 }
 
 // Wallpaper Page

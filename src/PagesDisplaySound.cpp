@@ -203,6 +203,37 @@ private:
   std::function<void(int)> m_onSelect;
 };
 
+void addDisplayPreviewBanner(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto* previewBanner = new Banner();
+  previewBanner->setIcon(IconId::Monitor);
+  previewBanner->setTone(MessageTone::Warning);
+  previewBanner->setButtonLabel(QStringLiteral("Keep Changes"));
+  previewBanner->setDismissible(true);
+  previewBanner->setRevealed(false);
+  previewBanner->setOnButtonClicked([be]() { be->confirmDisplayPreview(); });
+  previewBanner->setOnDismissed([be]() { be->cancelDisplayPreview(); });
+  root->addChild(previewBanner, 0.0);
+
+  QObject::connect(be, &SettingsBackend::displayPreviewChanged, ctx.pageScope,
+                   [previewBanner](bool active, int secondsLeft, const QString&) {
+                     if (active) {
+                       previewBanner->setTitle(
+                           QStringLiteral("Keep these display settings? Reverting in %1 s.")
+                               .arg(std::max(1, secondsLeft)));
+                       previewBanner->setRevealed(true);
+                     } else {
+                       previewBanner->setRevealed(false);
+                     }
+                   });
+  if (const QVariantMap st = be->displayPreviewStatus(); st.value(QStringLiteral("active")).toBool()) {
+    previewBanner->setTitle(
+        QStringLiteral("Keep these display settings? Reverting in %1 s.")
+            .arg(std::max(1, st.value(QStringLiteral("secondsLeft"), 15).toInt())));
+    previewBanner->setRevealed(true);
+  }
+}
+
 } // namespace
 
 // Displays Page
@@ -210,6 +241,8 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* bright = be->brightness();
   auto selectedIdx = std::make_shared<int>(0);
+
+  addDisplayPreviewBanner(root, ctx);
 
   // Display topology card (native Card with Radius::Card = 14dp)
   auto* topoBody = new FlexItem(FlexDirection::Column);
@@ -248,15 +281,35 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     return &mons[static_cast<std::size_t>(std::clamp(*selectedIdx, 0, static_cast<int>(mons.size()) - 1))];
   };
 
+  auto bestHzForResolution = [](const MonitorInfo& m, int rw, int rh) -> double {
+    const QString prefix = QStringLiteral("%1x%2@").arg(rw).arg(rh);
+    double best = 0.0;
+    double bestDiff = 1e9;
+    for (const QString& mode : m.availableModes) {
+      if (!mode.startsWith(prefix)) continue;
+      QString hzStr = mode.mid(prefix.size());
+      hzStr.remove(QStringLiteral("Hz"), Qt::CaseInsensitive);
+      bool ok = false;
+      const double hz = hzStr.toDouble(&ok);
+      if (!ok || hz < 20.0) continue;
+      const double diff = std::abs(hz - m.refreshRate);
+      if (best <= 0.0 || diff < bestDiff) {
+        best = hz;
+        bestDiff = diff;
+      }
+    }
+    return best > 0.0 ? best : m.refreshRate;
+  };
+
   auto resTargets = std::make_shared<std::vector<std::pair<int, int>>>();
   auto* resCombo = addComboRow(
       cfgGroup, QStringLiteral("Resolution"), {},
-      {QStringLiteral("3840 × 2160 (Native)")}, 0,
-      [be, currentMonitor, resTargets](int idx) {
+      {QStringLiteral("Detecting…")}, 0,
+      [be, currentMonitor, resTargets, bestHzForResolution](int idx) {
         const auto* m = currentMonitor();
         if (!m || idx < 0 || idx >= static_cast<int>(resTargets->size())) return;
         const auto [rw, rh] = (*resTargets)[static_cast<std::size_t>(idx)];
-        be->applyMonitorConfig(*m, rw, rh, m->refreshRate, m->scale, m->transform);
+        be->applyMonitorConfig(*m, rw, rh, bestHzForResolution(*m, rw, rh), m->scale, m->transform);
       },
       IconId::Monitor);
 
@@ -354,19 +407,38 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
                           .arg(static_cast<int>(std::lround(sm.refreshRate))));
 
     resTargets->clear();
-    std::vector<QString> resOpts;
-    resOpts.push_back(QStringLiteral("%1 × %2 (Native)").arg(sm.width).arg(sm.height));
-    resTargets->push_back({sm.width, sm.height});
-    if (sm.width != 2560 || sm.height != 1440) {
-      resOpts.push_back(QStringLiteral("2560 × 1440"));
-      resTargets->push_back({2560, 1440});
+    static const QRegularExpression kModeRe(QStringLiteral("^(\\d+)x(\\d+)@"));
+    for (const QString& mode : sm.availableModes) {
+      const auto match = kModeRe.match(mode);
+      if (!match.hasMatch()) continue;
+      const int mw = match.captured(1).toInt();
+      const int mh = match.captured(2).toInt();
+      if (mw <= 0 || mh <= 0) continue;
+      const std::pair<int, int> pair{mw, mh};
+      if (std::find(resTargets->begin(), resTargets->end(), pair) == resTargets->end()) {
+        resTargets->push_back(pair);
+      }
     }
-    if (sm.width != 1920 || sm.height != 1080) {
-      resOpts.push_back(QStringLiteral("1920 × 1080"));
-      resTargets->push_back({1920, 1080});
+    if (std::find(resTargets->begin(), resTargets->end(), std::pair<int, int>{sm.width, sm.height}) == resTargets->end()) {
+      resTargets->push_back({sm.width, sm.height});
+    }
+    std::sort(resTargets->begin(), resTargets->end(), [](const auto& a, const auto& b) {
+      const long long pa = 1LL * a.first * a.second;
+      const long long pb = 1LL * b.first * b.second;
+      if (pa != pb) return pa > pb;
+      return a.first > b.first;
+    });
+    std::vector<QString> resOpts;
+    resOpts.reserve(resTargets->size());
+    int activeResIdx = 0;
+    for (int k = 0; k < static_cast<int>(resTargets->size()); ++k) {
+      const auto [rw, rh] = (*resTargets)[static_cast<std::size_t>(k)];
+      if (rw == sm.width && rh == sm.height) activeResIdx = k;
+      resOpts.push_back(k == 0 ? QStringLiteral("%1 × %2 (Native)").arg(rw).arg(rh)
+                               : QStringLiteral("%1 × %2").arg(rw).arg(rh));
     }
     resCombo->setOptions(resOpts);
-    resCombo->setSelectedIndex(0);
+    resCombo->setSelectedIndex(activeResIdx);
 
     hzTargets->clear();
     std::vector<QString> hzOpts;
@@ -465,6 +537,8 @@ void buildDisplayDetailPage(FlexItem* root, PageContext& ctx) {
     return;
   }
   const auto m = mons[static_cast<std::size_t>(idx)];
+
+  addDisplayPreviewBanner(root, ctx);
 
   auto* g1 = makeGroup(root, QStringLiteral("Orientation"));
   const std::vector<QString> rots = {

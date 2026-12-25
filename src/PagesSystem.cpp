@@ -7,7 +7,6 @@
 #include "FirewallBridge.h"
 #include "PluginScanner.h"
 #include "SecurityBridge.h"
-#include "SettingsStore.h"
 #include "SystemInfo.h"
 #include "SystemdBridge.h"
 #include "UpdatesBridge.h"
@@ -15,6 +14,7 @@
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QStorageInfo>
 
 #include <algorithm>
@@ -90,6 +90,23 @@ void buildLockScreenPage(FlexItem* root, PageContext& ctx) {
   addSwitchRow(g2, QStringLiteral("Allow playback controls while locked"), {},
                be->getBool(QStringLiteral("power"), QStringLiteral("lockAllowControls"), false),
                [be](bool on) { be->set(QStringLiteral("power"), QStringLiteral("lockAllowControls"), on); });
+
+  auto* g3 = makeGroup(root, QStringLiteral("Login Screen"));
+  auto syncBtnPtr = std::make_shared<QPointer<Button>>();
+  auto* syncBtn = makeActionButton(
+      QStringLiteral("Sync…"), ButtonVariant::Utility,
+      [be, syncBtnPtr, toast = ctx.showToast]() {
+        if (*syncBtnPtr) (*syncBtnPtr)->setEnabled(false);
+        be->syncGreeterAsync([syncBtnPtr, toast](bool ok, const QString&) {
+          if (*syncBtnPtr) (*syncBtnPtr)->setEnabled(true);
+          if (ok && toast) toast(QStringLiteral("Login screen updated"));
+        });
+      },
+      Tokens::ControlSize::Sm);
+  *syncBtnPtr = syncBtn;
+  addActionRow(g3, QStringLiteral("Sync settings to Login Screen"),
+               QStringLiteral("Copy active monitor layout and keyboard/touchpad preferences to the greeter"),
+               syncBtn, IconId::Monitor);
 }
 
 // Privacy & Security Page
@@ -249,8 +266,8 @@ void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
   auto* g1 = makeGroup(root, QStringLiteral("Vision"));
   addSwitchRow(g1, QStringLiteral("High contrast"),
                QStringLiteral("Pure black and white surfaces with sharper control boundaries"),
-               be->getBool(QStringLiteral("bar"), QStringLiteral("highContrast"), false),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("highContrast"), on); },
+               be->getBool(QStringLiteral("appearance"), QStringLiteral("highContrast"), false),
+               [be](bool on) { be->set(QStringLiteral("appearance"), QStringLiteral("highContrast"), on); },
                IconId::Contrast);
   addSwitchRow(g1, QStringLiteral("Reduce transparency"),
                QStringLiteral("Replace frosted blur with solid opaque surfaces"),
@@ -258,15 +275,18 @@ void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
                [be](bool on) { be->set(QStringLiteral("glass"), QStringLiteral("reduceTransparency"), on); });
   addSwitchRow(g1, QStringLiteral("Reduce motion"),
                QStringLiteral("Disable smooth animations and window transitions"),
-               be->getBool(QStringLiteral("bar"), QStringLiteral("reduceMotion"), false),
+               be->getBool(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), false),
                [be](bool on) {
-                 be->set(QStringLiteral("bar"), QStringLiteral("reduceMotion"), on);
+                 be->set(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), on);
                  Theme::instance().setReduceMotion(on);
                });
+  const int curCursorSz = std::clamp(be->currentCursorSize(), 18, 64);
   addNativeSliderRow(
-      g1, QStringLiteral("Cursor size"), {}, 18, 64, 2, 24, QStringLiteral(" px"), 0,
-      [be](double v) { be->setA11yCursorSizeAsync(static_cast<int>(std::lround(v))); });
-  addNativeSliderRow(
+      g1, QStringLiteral("Cursor size"), {}, 18, 64, 2, curCursorSz, QStringLiteral(" px"), 0,
+      [be](double v) {
+        be->applyGlobalCursor(be->currentCursorTheme(), static_cast<int>(std::lround(v)));
+      });
+  auto* zoomRow = addNativeSliderRow(
       g1, QStringLiteral("Screen zoom"), {}, 1.0, 4.0, 0.25, 1.0, QStringLiteral("×"), 2,
       [be](double v) { be->setA11yZoomAsync(v); });
 
@@ -284,6 +304,13 @@ void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
                                 Tokens::ControlSize::Sm),
                IconId::Speaker);
 
+  QObject::connect(a11y, &A11yBridge::hyprStatusReady, ctx.pageScope,
+                   [zoomRow](const QVariantMap& st) {
+                     if (st.contains(QStringLiteral("zoom"))) {
+                       const double z = std::clamp(st.value(QStringLiteral("zoom"), 1.0).toDouble(), 1.0, 4.0);
+                       zoomRow->setValue(z);
+                     }
+                   });
   QObject::connect(audio, &AudioBridge::audioA11yStatusReady, ctx.pageScope,
                    [monoSw](const QVariantMap& st) {
                      monoSw->setChecked(st.value(QStringLiteral("monoActive"),
@@ -291,6 +318,7 @@ void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
                    });
   QObject::connect(a11y, &A11yBridge::speechStatusReady, ctx.pageScope,
                    [orcaSw](const QVariantMap& st) { orcaSw->setChecked(st.value(QStringLiteral("orcaRunning")).toBool()); });
+  a11y->refreshHyprStatus();
   audio->refreshAudioA11yStatus();
   a11y->refreshSpeechStatus();
 }
@@ -420,7 +448,7 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
             QStringLiteral("Manage autostart applications and background user services"), {},
             IconId::Power, [nav = ctx.navigate]() { nav(QStringLiteral("login-items"), {}); });
   addNavRow(mGroup, QStringLiteral("Configuration Health"),
-            QStringLiteral("Inspect SettingsStore schema diagnostics and config.json"), {},
+            QStringLiteral("Inspect schema diagnostics for config.json"), {},
             IconId::Info, [nav = ctx.navigate]() { nav(QStringLiteral("diagnostics"), {}); });
   addNavRow(mGroup, QStringLiteral("About Lerp Settings"),
             QStringLiteral("Version, license, and credits"), {},
@@ -453,16 +481,14 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                        if (id != QLatin1String("reset")) return;
                        be->reset(QStringLiteral("appearance"));
                        be->reset(QStringLiteral("glass"));
-                       QVariantMap barReset;
-                       barReset.insert(QStringLiteral("darkMode"), true);
-                       barReset.insert(QStringLiteral("appearanceMode"), QStringLiteral("dark"));
-                       barReset.insert(QStringLiteral("accent"), QString());
-                       barReset.insert(QStringLiteral("fontFamily"), QStringLiteral("Geist"));
-                       barReset.insert(QStringLiteral("highContrast"), false);
-                       barReset.insert(QStringLiteral("reduceMotion"), false);
-                       be->patch(QStringLiteral("bar"), barReset);
+                       Theme::instance().setDark(true);
                        Theme::instance().clearAccentOverride();
+                       Theme::instance().setFontFamily(QStringLiteral("Inter"));
+                       Theme::instance().setSerifFontFamily(QStringLiteral("Noto Serif"));
+                       Theme::instance().setMonoFontFamily(QStringLiteral("JetBrains Mono"));
                        Theme::instance().setReduceMotion(false);
+                       Theme::instance().setHighContrast(false);
+                       Theme::instance().setReduceTransparency(false);
                        if (toast) toast(QStringLiteral("Appearance reset to defaults"));
                      },
                  });
@@ -568,34 +594,46 @@ void buildLoginItemsPage(FlexItem* root, PageContext& ctx) {
   }
 
   auto* svcGroup = makeGroup(root, QStringLiteral("Lerp User Services"));
+  addValueRow(svcGroup, QStringLiteral("lerp-settingsd.service"), QStringLiteral("Headless single-writer settings daemon"));
   addValueRow(svcGroup, QStringLiteral("lerpkit-pool.service"), QStringLiteral("Pre-warmed C++23 app pool"));
-  addValueRow(svcGroup, QStringLiteral("xdg-desktop-portal-lerp"), QStringLiteral("XDG FileChooser & screen portal"));
+  addValueRow(svcGroup, QStringLiteral("xdg-desktop-portal-lerp"), QStringLiteral("XDG Settings v2, FileChooser & screen portal"));
   Q_UNUSED(ctx);
 }
 
 // Configuration Health / Diagnostics Sub-Page
 void buildDiagnosticsPage(FlexItem* root, PageContext& ctx) {
-  auto* store = ctx.backend->store();
-  auto* g1 = makeGroup(root, QStringLiteral("SettingsStore Status"));
-  addValueRow(g1, QStringLiteral("Configuration file"), store->path());
-  addValueRow(g1, QStringLiteral("Schema version"), QStringLiteral("v%1").arg(store->schemaVersion()));
-  addValueRow(g1, QStringLiteral("Generation"), QString::number(store->generation()));
+  auto* be = ctx.backend;
+  auto* g1 = makeGroup(root, QStringLiteral("Settings Engine Status"));
+  addValueRow(g1, QStringLiteral("Authority"),
+              be->daemonBacked() ? QStringLiteral("lerp-settingsd (RO D-Bus + Private Admin Bus)")
+                                 : QStringLiteral("Disconnected (lerp-settingsd offline)"));
+  addValueRow(g1, QStringLiteral("Configuration directory"), be->configDirectory());
+  addValueRow(g1, QStringLiteral("Schema version"), QStringLiteral("v%1").arg(be->schemaVersion()));
 
-  const QVariantList diags = store->diagnostics();
+  const QVariantList diags = be->storeDiagnostics();
   if (diags.isEmpty()) {
     auto* okMsg = new InlineMessage();
     okMsg->setTone(MessageTone::Positive);
-    okMsg->setTitle(QStringLiteral("All Settings Valid"));
-    okMsg->setText(QStringLiteral("0 schema warnings or quarantined keys detected in config.json."));
+    okMsg->setTitle(QStringLiteral("Settings Store Healthy"));
+    okMsg->setText(QStringLiteral("lerp-settingsd is online and config.json is writable."));
     root->addChild(okMsg, 0.0);
   } else {
+    bool hasError = false;
+    for (const QVariant& item : diags) {
+      if (item.toMap().value(QStringLiteral("severity")).toString() == QLatin1String("error"))
+        hasError = true;
+    }
     auto* warnMsg = new InlineMessage();
-    warnMsg->setTone(MessageTone::Warning);
-    warnMsg->setTitle(QStringLiteral("%1 Validation Notice%2").arg(diags.size()).arg(diags.size() == 1 ? QString() : QStringLiteral("s")));
-    warnMsg->setText(QStringLiteral("Inspect quarantined or deprecated configuration keys below."));
+    warnMsg->setTone(hasError ? MessageTone::Danger : MessageTone::Warning);
+    warnMsg->setTitle(hasError
+                          ? QStringLiteral("Settings Store Unavailable or Write-Blocked")
+                          : QStringLiteral("%1 Validation Notice%2")
+                                .arg(diags.size())
+                                .arg(diags.size() == 1 ? QString() : QStringLiteral("s")));
+    warnMsg->setText(diags.first().toMap().value(QStringLiteral("message")).toString());
     root->addChild(warnMsg, 0.0);
 
-    auto* g2 = makeGroup(root, QStringLiteral("Validation Notices"));
+    auto* g2 = makeGroup(root, QStringLiteral("Diagnostic Notices"));
     for (const QVariant& item : diags) {
       const QVariantMap d = item.toMap();
       addValueRow(g2, d.value(QStringLiteral("code"), QStringLiteral("Notice")).toString(),

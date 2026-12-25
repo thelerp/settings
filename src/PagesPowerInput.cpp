@@ -167,9 +167,7 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
       15, 80, 5, be->getInt(QStringLiteral("input"), QStringLiteral("kbRepeatRate"), 35),
       QStringLiteral("/s"), 0,
       [be](double v) {
-        const int iv = static_cast<int>(std::lround(v));
-        be->set(QStringLiteral("input"), QStringLiteral("kbRepeatRate"), iv);
-        be->hyprCommandThrottled(QStringLiteral("repeat_rate"), QStringLiteral("keyword input:repeat_rate %1").arg(iv));
+        be->set(QStringLiteral("input"), QStringLiteral("kbRepeatRate"), static_cast<int>(std::lround(v)));
       },
       IconId::Keyboard);
   addNativeSliderRow(
@@ -178,33 +176,41 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
       150, 700, 25, be->getInt(QStringLiteral("input"), QStringLiteral("kbRepeatDelay"), 250),
       QStringLiteral("ms"), 0,
       [be](double v) {
-        const int iv = static_cast<int>(std::lround(v));
-        be->set(QStringLiteral("input"), QStringLiteral("kbRepeatDelay"), iv);
-        be->hyprCommandThrottled(QStringLiteral("repeat_delay"), QStringLiteral("keyword input:repeat_delay %1").arg(iv));
+        be->set(QStringLiteral("input"), QStringLiteral("kbRepeatDelay"), static_cast<int>(std::lround(v)));
       });
 
   auto* g2 = makeGroup(root, QStringLiteral("Input Sources"));
-  const std::vector<QString> layoutLabels = {
+  std::vector<QString> layoutLabels = {
       QStringLiteral("US English (us)"), QStringLiteral("US + Arabic (us,ara)"),
       QStringLiteral("US + French (us,fr)"), QStringLiteral("US + German (us,de)"),
       QStringLiteral("US + Spanish (us,es)"), QStringLiteral("US + Russian (us,ru)"),
   };
-  const std::vector<QString> layoutVals = {
+  std::vector<QString> layoutVals = {
       QStringLiteral("us"), QStringLiteral("us,ara"), QStringLiteral("us,fr"),
       QStringLiteral("us,de"), QStringLiteral("us,es"), QStringLiteral("us,ru"),
   };
-  const QString curLayout = be->getString(QStringLiteral("input"), QStringLiteral("kbLayout"), QStringLiteral("us"));
+  const QString curLayout = be->getString(QStringLiteral("input"), QStringLiteral("kbLayout")).trimmed();
   int lIdx = 0;
-  for (int i = 0; i < static_cast<int>(layoutVals.size()); ++i) {
-    if (layoutVals[static_cast<std::size_t>(i)] == curLayout) lIdx = i;
+  if (!curLayout.isEmpty()) {
+    bool found = false;
+    for (int i = 0; i < static_cast<int>(layoutVals.size()); ++i) {
+      if (layoutVals[static_cast<std::size_t>(i)] == curLayout) {
+        lIdx = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      layoutLabels.insert(layoutLabels.begin(), QStringLiteral("Custom (%1)").arg(curLayout));
+      layoutVals.insert(layoutVals.begin(), curLayout);
+      lIdx = 0;
+    }
   }
   addComboRow(g2, QStringLiteral("Keyboard layouts"),
               QStringLiteral("XKB layouts cycled with Alt+Shift"), layoutLabels, lIdx,
               [be, layoutVals](int i) {
                 if (i < 0 || i >= static_cast<int>(layoutVals.size())) return;
-                const QString v = layoutVals[static_cast<std::size_t>(i)];
-                be->set(QStringLiteral("input"), QStringLiteral("kbLayout"), v);
-                be->hyprCommand(QStringLiteral("keyword input:kb_layout %1").arg(v));
+                be->set(QStringLiteral("input"), QStringLiteral("kbLayout"), layoutVals[static_cast<std::size_t>(i)]);
               },
               IconId::Globe);
 
@@ -230,7 +236,6 @@ void buildMousePage(FlexItem* root, PageContext& ctx) {
       {}, 1,
       [be](double v) {
         be->set(QStringLiteral("input"), QStringLiteral("mouseSens"), v);
-        be->hyprCommandThrottled(QStringLiteral("sensitivity"), QStringLiteral("keyword input:sensitivity %1").arg(v, 0, 'f', 2));
       },
       IconId::Mouse);
   addSwitchRow(g1, QStringLiteral("Natural scrolling"),
@@ -238,7 +243,6 @@ void buildMousePage(FlexItem* root, PageContext& ctx) {
                be->getBool(QStringLiteral("input"), QStringLiteral("mouseNatural"), false),
                [be](bool on) {
                  be->set(QStringLiteral("input"), QStringLiteral("mouseNatural"), on);
-                 be->hyprCommand(QStringLiteral("keyword input:natural_scroll %1").arg(on ? 1 : 0));
                });
 }
 
@@ -251,7 +255,6 @@ void buildTrackpadPage(FlexItem* root, PageContext& ctx) {
                be->getBool(QStringLiteral("input"), QStringLiteral("tpTap"), true),
                [be](bool on) {
                  be->set(QStringLiteral("input"), QStringLiteral("tpTap"), on);
-                 be->hyprCommand(QStringLiteral("keyword input:touchpad:tap-to-click %1").arg(on ? 1 : 0));
                },
                IconId::Trackpad);
   addSwitchRow(g1, QStringLiteral("Tap and drag"),
@@ -273,14 +276,12 @@ void buildTrackpadPage(FlexItem* root, PageContext& ctx) {
                be->getBool(QStringLiteral("input"), QStringLiteral("tpNatural"), true),
                [be](bool on) {
                  be->set(QStringLiteral("input"), QStringLiteral("tpNatural"), on);
-                 be->hyprCommand(QStringLiteral("keyword input:touchpad:natural_scroll %1").arg(on ? 1 : 0));
                });
   addNativeSliderRow(
       g2, QStringLiteral("Scroll speed"), {}, 0.2, 2.0, 0.1,
       be->getDouble(QStringLiteral("input"), QStringLiteral("tpScroll"), 0.7), QStringLiteral("×"), 1,
       [be](double v) {
         be->set(QStringLiteral("input"), QStringLiteral("tpScroll"), v);
-        be->hyprCommandThrottled(QStringLiteral("scroll_factor"), QStringLiteral("keyword input:touchpad:scroll_factor %1").arg(v, 0, 'f', 2));
       });
   addSwitchRow(g2, QStringLiteral("Disable while typing"),
                QStringLiteral("Ignore accidental palm brushes while typing"),
@@ -313,12 +314,22 @@ void buildPrintersPage(FlexItem* root, PageContext& ctx) {
   addLoadingRow(g1, QStringLiteral("Checking CUPS print queues…"));
 
   auto* g2 = makeGroup(root, QStringLiteral("Paper & Defaults"));
-  const std::vector<QString> papers = {QStringLiteral("A4"), QStringLiteral("Letter"), QStringLiteral("Legal"), QStringLiteral("A5")};
+  const std::vector<QString> papers = {QStringLiteral("A4"), QStringLiteral("Letter"), QStringLiteral("Legal")};
+  const QString curPaper = ctx.backend->getString(QStringLiteral("system"), QStringLiteral("paperSize"), QStringLiteral("A4"));
+  int initPaperIdx = 0;
+  for (int i = 0; i < static_cast<int>(papers.size()); ++i) {
+    if (papers[static_cast<std::size_t>(i)].compare(curPaper, Qt::CaseInsensitive) == 0) {
+      initPaperIdx = i;
+      break;
+    }
+  }
   auto* paperCombo = addComboRow(g2, QStringLiteral("Default paper size"),
-                                 QStringLiteral("Saved to ~/.cups/lpoptions for local print jobs"), papers, 0,
-                                 [pr, papers](int idx) {
+                                 QStringLiteral("Saved to ~/.cups/lpoptions and system settings"), papers, initPaperIdx,
+                                 [be = ctx.backend, pr, papers](int idx) {
                                    if (idx >= 0 && idx < static_cast<int>(papers.size())) {
-                                     pr->setPaperSize(papers[static_cast<std::size_t>(idx)]);
+                                     const QString sz = papers[static_cast<std::size_t>(idx)];
+                                     be->set(QStringLiteral("system"), QStringLiteral("paperSize"), sz);
+                                     pr->setPaperSize(sz);
                                    }
                                  },
                                  IconId::Printer);
