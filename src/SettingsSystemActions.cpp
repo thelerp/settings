@@ -20,7 +20,6 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QProcess>
-#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
@@ -40,11 +39,6 @@ namespace lerp::settings {
 
 namespace {
 
-std::mutex& configIoMutex() {
-  static std::mutex mu;
-  return mu;
-}
-
 std::mutex& audioBridgeMutex() {
   static std::mutex mu;
   return mu;
@@ -55,15 +49,7 @@ std::mutex& a11yBridgeMutex() {
   return mu;
 }
 
-QString xmlEscape(QString s) {
-  s.replace(QLatin1Char('&'), QStringLiteral("&amp;"));
-  s.replace(QLatin1Char('<'), QStringLiteral("&lt;"));
-  s.replace(QLatin1Char('>'), QStringLiteral("&gt;"));
-  s.replace(QLatin1Char('"'), QStringLiteral("&quot;"));
-  return s;
-}
-
-QString readIniKeyUnlocked(const QString& path, const QString& section, const QString& key) {
+QString readIniKey(const QString& path, const QString& section, const QString& key) {
   QFile f(path);
   if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
   QTextStream in(&f);
@@ -87,124 +73,6 @@ QString readIniKeyUnlocked(const QString& path, const QString& section, const QS
     }
   }
   return {};
-}
-
-QString readIniKey(const QString& path, const QString& section, const QString& key) {
-  std::lock_guard<std::mutex> lk(configIoMutex());
-  return readIniKeyUnlocked(path, section, key);
-}
-
-bool updateIniKeysUnlocked(const QString& path, const QString& section,
-                           const std::vector<std::pair<QString, QString>>& updates) {
-  QDir().mkpath(QFileInfo(path).absolutePath());
-  QStringList lines;
-  {
-    QFile f(path);
-    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      QTextStream in(&f);
-      while (!in.atEnd()) lines.append(in.readLine());
-    }
-  }
-
-  const QString secHdr = QLatin1Char('[') + section + QLatin1Char(']');
-  int secStart = -1;
-  int secEnd = static_cast<int>(lines.size());
-  for (int i = 0; i < lines.size(); ++i) {
-    const QString t = lines[i].trimmed();
-    if (t.startsWith(QLatin1Char('[')) && t.endsWith(QLatin1Char(']'))) {
-      if (secStart >= 0) {
-        secEnd = i;
-        break;
-      }
-      if (t.compare(secHdr, Qt::CaseInsensitive) == 0) secStart = i;
-    }
-  }
-
-  if (secStart < 0) {
-    if (!lines.isEmpty() && !lines.last().trimmed().isEmpty()) lines.append(QString());
-    secStart = static_cast<int>(lines.size());
-    lines.append(secHdr);
-    secEnd = static_cast<int>(lines.size());
-  }
-
-  for (const auto& [key, val] : updates) {
-    bool replaced = false;
-    for (int i = secStart + 1; i < secEnd; ++i) {
-      const QString t = lines[i].trimmed();
-      const int eq = t.indexOf(QLatin1Char('='));
-      if (eq > 0 && t.left(eq).trimmed() == key) {
-        lines[i] = key + QLatin1Char('=') + val;
-        replaced = true;
-        break;
-      }
-    }
-    if (!replaced) {
-      lines.insert(secEnd, key + QLatin1Char('=') + val);
-      ++secEnd;
-    }
-  }
-
-  QSaveFile sf(path);
-  if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) return false;
-  QTextStream out(&sf);
-  for (const QString& l : lines) out << l << '\n';
-  return sf.commit();
-}
-
-void writeFontconfigDefaultsUnlocked(const QString& sans, const QString& serif, const QString& mono) {
-  const QString cfgHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME")
-      ? qEnvironmentVariable("XDG_CONFIG_HOME")
-      : (QDir::homePath() + QStringLiteral("/.config"));
-  const QString confPath = cfgHome + QStringLiteral("/fontconfig/conf.d/56-lerp-fonts.conf");
-  QDir().mkpath(QFileInfo(confPath).absolutePath());
-
-  QString xml = QStringLiteral(
-      "<?xml version=\"1.0\"?>\n"
-      "<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
-      "<!-- Managed by Lerp Settings (priority 56: overrides 55-generic-defaults, preserves 60+ script/emoji rules). -->\n"
-      "<fontconfig>\n");
-
-  auto addBind = [&xml](const char* generic, const QString& family) {
-    if (family.isEmpty()) return;
-    xml += QStringLiteral(
-               "  <match target=\"pattern\">\n"
-               "    <test name=\"family\" compare=\"eq\"><string>%1</string></test>\n"
-               "    <edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>%2</string></edit>\n"
-               "  </match>\n")
-               .arg(QString::fromLatin1(generic), xmlEscape(family));
-  };
-
-  addBind("sans-serif", sans);
-  addBind("system-ui", sans);
-  addBind("ui-sans-serif", sans);
-  addBind("ui-rounded", sans);
-  addBind("serif", serif);
-  addBind("ui-serif", serif);
-  addBind("monospace", mono);
-  addBind("ui-monospace", mono);
-  xml += QStringLiteral("</fontconfig>\n");
-
-  QSaveFile sf(confPath);
-  if (sf.open(QIODevice::WriteOnly | QIODevice::Text)) {
-    sf.write(xml.toUtf8());
-    sf.commit();
-  }
-}
-
-void runDetachedTool(const QString& exe, const QStringList& args) {
-  const QString bin = QStandardPaths::findExecutable(exe);
-  if (!bin.isEmpty()) QProcess::startDetached(bin, args);
-}
-
-QString extractGtkFontSize(const QString& gtkFontSpec, const QString& fallbackSize) {
-  const QString trimmed = gtkFontSpec.trimmed();
-  const int sp = trimmed.lastIndexOf(QLatin1Char(' '));
-  if (sp > 0) {
-    bool ok = false;
-    const int sz = trimmed.mid(sp + 1).toInt(&ok);
-    if (ok && sz >= 6 && sz <= 48) return QString::number(sz);
-  }
-  return fallbackSize;
 }
 
 } // namespace
@@ -495,26 +363,6 @@ void SettingsBackend::setMonoAudioAsync(bool enabled) {
   }).detach();
 }
 
-void SettingsBackend::setA11yCursorSizeAsync(int px) {
-  m_pendingCursorSize = std::clamp(px, 16, 64);
-  if (!m_cursorTimer) {
-    m_cursorTimer = new QTimer(this);
-    m_cursorTimer->setSingleShot(true);
-    m_cursorTimer->setInterval(80);
-    connect(m_cursorTimer, &QTimer::timeout, this, [this]() {
-      const int sz = m_pendingCursorSize;
-      auto disp = m_disp;
-      std::thread([disp, sz]() {
-        std::lock_guard<std::mutex> lk(a11yBridgeMutex());
-        if (!disp || !disp->alive.load(std::memory_order_acquire)) return;
-        A11yBridge tmp;
-        tmp.setCursorSize(sz);
-      }).detach();
-    });
-  }
-  if (!m_cursorTimer->isActive()) m_cursorTimer->start();
-}
-
 void SettingsBackend::setA11yZoomAsync(double zoom) {
   m_pendingZoom = std::clamp(zoom, 1.0, 4.0);
   if (!m_zoomTimer) {
@@ -704,13 +552,15 @@ void SettingsBackend::pumpWallpaperApply() {
       if (!self) return;
       self->m_applyingWallpaper = false;
       if (applied) {
+        bool saved = true;
         if (!viaShell) {
-          QVariantMap p;
-          p.insert(QStringLiteral("wallpaperPath"), path);
-          p.insert(QStringLiteral("wpRestorePath"), path);
-          self->patch(QStringLiteral("bar"), p);
+          // Separate persistent config (`bar.wallpaperPath`) and ephemeral state (`wpRestorePath`).
+          const bool cfgOk = self->set(QStringLiteral("bar"), QStringLiteral("wallpaperPath"), path);
+          const bool stateOk = self->patchState(QJsonObject{{QStringLiteral("wpRestorePath"), path}});
+          saved = cfgOk && stateOk;
         }
-        emit self->toastMessage(QStringLiteral("Wallpaper updated"));
+        if (saved)
+          emit self->toastMessage(QStringLiteral("Wallpaper updated"));
       } else {
         emit self->toastMessage(QStringLiteral("Could not apply wallpaper"));
       }
@@ -924,25 +774,25 @@ QStringList SettingsBackend::installedCursorThemes() const {
 }
 
 QString SettingsBackend::currentSansFont() {
-  QString f = getString(QStringLiteral("bar"), QStringLiteral("fontFamily")).trimmed();
+  QString f = getString(QStringLiteral("appearance"), QStringLiteral("fontFamily")).trimmed();
   if (f.isEmpty()) f = lerp::kit::Theme::instance().fontFamily();
   return f.isEmpty() ? QStringLiteral("Inter") : f;
 }
 
 QString SettingsBackend::currentSerifFont() {
-  QString f = getString(QStringLiteral("bar"), QStringLiteral("serifFontFamily")).trimmed();
+  QString f = getString(QStringLiteral("appearance"), QStringLiteral("serifFontFamily")).trimmed();
   if (f.isEmpty()) f = lerp::kit::Theme::instance().serifFontFamily();
   return f.isEmpty() ? QStringLiteral("Noto Serif") : f;
 }
 
 QString SettingsBackend::currentMonoFont() {
-  QString f = getString(QStringLiteral("bar"), QStringLiteral("monoFontFamily")).trimmed();
+  QString f = getString(QStringLiteral("appearance"), QStringLiteral("monoFontFamily")).trimmed();
   if (f.isEmpty()) f = lerp::kit::Theme::instance().monoFontFamily();
-  return f.isEmpty() ? QStringLiteral("JetBrainsMono Nerd Font") : f;
+  return f.isEmpty() ? QStringLiteral("JetBrains Mono") : f;
 }
 
 QString SettingsBackend::currentIconTheme() {
-  QString t = getString(QStringLiteral("bar"), QStringLiteral("iconTheme")).trimmed();
+  QString t = getString(QStringLiteral("appearance"), QStringLiteral("iconTheme")).trimmed();
   const QString home = QDir::homePath();
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-4.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-icon-theme-name"));
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-3.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-icon-theme-name"));
@@ -955,7 +805,7 @@ QString SettingsBackend::currentIconTheme() {
 }
 
 QString SettingsBackend::currentCursorTheme() {
-  QString t = getString(QStringLiteral("bar"), QStringLiteral("cursorTheme")).trimmed();
+  QString t = getString(QStringLiteral("appearance"), QStringLiteral("cursorTheme")).trimmed();
   const QString home = QDir::homePath();
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-4.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-cursor-theme-name"));
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-3.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-cursor-theme-name"));
@@ -971,7 +821,7 @@ QString SettingsBackend::currentCursorTheme() {
 }
 
 int SettingsBackend::currentCursorSize() {
-  int sz = getInt(QStringLiteral("bar"), QStringLiteral("cursorSize"), 0);
+  int sz = getInt(QStringLiteral("appearance"), QStringLiteral("cursorSize"), 0);
   if (sz < 16 || sz > 96) {
     const QString home = QDir::homePath();
     bool ok = false;
@@ -991,63 +841,19 @@ void SettingsBackend::applyGlobalFonts(const QString& sans, const QString& serif
   p.insert(QStringLiteral("fontFamily"), sSans);
   p.insert(QStringLiteral("serifFontFamily"), sSerif);
   p.insert(QStringLiteral("monoFontFamily"), sMono);
-  patch(QStringLiteral("bar"), p);
+  if (!patch(QStringLiteral("appearance"), p)) return;
 
   lerp::kit::Theme::instance().setFontFamily(sSans);
   lerp::kit::Theme::instance().setSerifFontFamily(sSerif);
   lerp::kit::Theme::instance().setMonoFontFamily(sMono);
-
-  // Apply Fontconfig, GTK3/4, and GSettings off the GUI thread (serialized via configIoMutex).
-  const QString home = QDir::homePath();
-  std::thread([home, sSans, sSerif, sMono]() {
-    QString gtkFontVal;
-    {
-      std::lock_guard<std::mutex> lk(configIoMutex());
-      writeFontconfigDefaultsUnlocked(sSans, sSerif, sMono);
-
-      const QString gtk3 = home + QStringLiteral("/.config/gtk-3.0/settings.ini");
-      const QString gtk4 = home + QStringLiteral("/.config/gtk-4.0/settings.ini");
-      const QString gtkSz = extractGtkFontSize(readIniKeyUnlocked(gtk4, QStringLiteral("Settings"), QStringLiteral("gtk-font-name")), QStringLiteral("10"));
-      gtkFontVal = sSans + QLatin1Char(' ') + gtkSz;
-      updateIniKeysUnlocked(gtk3, QStringLiteral("Settings"), {{QStringLiteral("gtk-font-name"), gtkFontVal}});
-      updateIniKeysUnlocked(gtk4, QStringLiteral("Settings"), {{QStringLiteral("gtk-font-name"), gtkFontVal}});
-    }
-
-    runDetachedTool(QStringLiteral("gsettings"), {QStringLiteral("set"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("font-name"), gtkFontVal});
-    runDetachedTool(QStringLiteral("gsettings"), {QStringLiteral("set"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("document-font-name"), sSerif + QStringLiteral(" 11")});
-    runDetachedTool(QStringLiteral("gsettings"), {QStringLiteral("set"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("monospace-font-name"), sMono + QStringLiteral(" 10")});
-  }).detach();
-
-  // Live-update Hyprlerp titlebar font if running.
-  hyprCommand(QStringLiteral("keyword plugin:lerp_titlebar:font_family %1").arg(sSans));
 }
 
 void SettingsBackend::applyGlobalIconTheme(const QString& theme) {
   const QString t = theme.trimmed();
   if (t.isEmpty()) return;
 
-  set(QStringLiteral("bar"), QStringLiteral("iconTheme"), t);
+  if (!set(QStringLiteral("appearance"), QStringLiteral("iconTheme"), t)) return;
   lerp::kit::Theme::instance().setIconTheme(t);
-
-  const QString home = QDir::homePath();
-  std::thread([home, t]() {
-    {
-      std::lock_guard<std::mutex> lk(configIoMutex());
-      updateIniKeysUnlocked(home + QStringLiteral("/.config/gtk-3.0/settings.ini"), QStringLiteral("Settings"),
-                            {{QStringLiteral("gtk-icon-theme-name"), t}});
-      updateIniKeysUnlocked(home + QStringLiteral("/.config/gtk-4.0/settings.ini"), QStringLiteral("Settings"),
-                            {{QStringLiteral("gtk-icon-theme-name"), t}});
-      updateIniKeysUnlocked(home + QStringLiteral("/.config/kdeglobals"), QStringLiteral("Icons"),
-                            {{QStringLiteral("Theme"), t}});
-      if (QFileInfo::exists(home + QStringLiteral("/.config/qt6ct/qt6ct.conf"))) {
-        updateIniKeysUnlocked(home + QStringLiteral("/.config/qt6ct/qt6ct.conf"), QStringLiteral("Appearance"),
-                              {{QStringLiteral("icon_theme"), t}});
-      }
-    }
-    runDetachedTool(QStringLiteral("gsettings"), {QStringLiteral("set"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("icon-theme"), t});
-    runDetachedTool(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("set-environment"), QStringLiteral("QS_ICON_THEME=") + t});
-    runDetachedTool(QStringLiteral("dbus-update-activation-environment"), {QStringLiteral("--systemd"), QStringLiteral("QS_ICON_THEME=") + t});
-  }).detach();
 }
 
 void SettingsBackend::applyGlobalCursor(const QString& theme, int size) {
@@ -1058,45 +864,7 @@ void SettingsBackend::applyGlobalCursor(const QString& theme, int size) {
   QVariantMap p;
   p.insert(QStringLiteral("cursorTheme"), t);
   p.insert(QStringLiteral("cursorSize"), sz);
-  patch(QStringLiteral("bar"), p);
-
-  // Instant live Wayland compositor cursor update!
-  hyprCommand(QStringLiteral("setcursor %1 %2").arg(t).arg(sz));
-
-  const QString home = QDir::homePath();
-  const QString szStr = QString::number(sz);
-  std::thread([home, t, szStr]() {
-    {
-      std::lock_guard<std::mutex> lk(configIoMutex());
-      updateIniKeysUnlocked(home + QStringLiteral("/.config/gtk-3.0/settings.ini"), QStringLiteral("Settings"), {
-          {QStringLiteral("gtk-cursor-theme-name"), t},
-          {QStringLiteral("gtk-cursor-theme-size"), szStr},
-      });
-      updateIniKeysUnlocked(home + QStringLiteral("/.config/gtk-4.0/settings.ini"), QStringLiteral("Settings"), {
-          {QStringLiteral("gtk-cursor-theme-name"), t},
-          {QStringLiteral("gtk-cursor-theme-size"), szStr},
-      });
-      updateIniKeysUnlocked(home + QStringLiteral("/.icons/default/index.theme"), QStringLiteral("Icon Theme"),
-                            {{QStringLiteral("Inherits"), t}});
-      updateIniKeysUnlocked(home + QStringLiteral("/.local/share/icons/default/index.theme"), QStringLiteral("Icon Theme"),
-                            {{QStringLiteral("Inherits"), t}});
-    }
-
-    runDetachedTool(QStringLiteral("gsettings"), {QStringLiteral("set"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("cursor-theme"), t});
-    runDetachedTool(QStringLiteral("gsettings"), {QStringLiteral("set"), QStringLiteral("org.gnome.desktop.interface"), QStringLiteral("cursor-size"), szStr});
-    runDetachedTool(QStringLiteral("systemctl"), {
-        QStringLiteral("--user"), QStringLiteral("set-environment"),
-        QStringLiteral("XCURSOR_THEME=") + t,
-        QStringLiteral("HYPRCURSOR_THEME=") + t,
-        QStringLiteral("HYPRCURSOR_SIZE=") + szStr,
-    });
-    runDetachedTool(QStringLiteral("dbus-update-activation-environment"), {
-        QStringLiteral("--systemd"),
-        QStringLiteral("XCURSOR_THEME=") + t,
-        QStringLiteral("HYPRCURSOR_THEME=") + t,
-        QStringLiteral("HYPRCURSOR_SIZE=") + szStr,
-    });
-  }).detach();
+  if (!patch(QStringLiteral("appearance"), p)) return;
 }
 
 } // namespace lerp::settings

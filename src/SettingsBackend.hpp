@@ -9,6 +9,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -17,7 +18,7 @@
 class QTimer;
 
 namespace SettingsCore {
-class SettingsStore;
+class SettingsAdminClient;
 }
 
 class A11yBridge;
@@ -70,6 +71,10 @@ struct MonitorInfo {
   int y = 0;
   int transform = 0;
   bool focused = false;
+  bool disabled = false;
+  int vrr = -1;
+  int bitdepth = 0;
+  QString mirror;
   QStringList availableModes;
   std::vector<double> availableScales;
 };
@@ -98,9 +103,13 @@ public:
   explicit SettingsBackend(QObject* parent = nullptr);
   ~SettingsBackend() override;
 
-  SettingsCore::SettingsStore* store();
+  bool daemonBacked() const;
+  QString configDirectory() const;
+  int schemaVersion() const;
+  QVariantList storeDiagnostics() const;
 
-  // Typed SettingsStore helpers
+  // Typed settings helpers (exclusively routed via lerp-settingsd RO D-Bus + admin socket;
+  // reads fall back to compiled defaults if the daemon is temporarily unavailable).
   bool getBool(const QString& section, const QString& key, bool fallback = false);
   int getInt(const QString& section, const QString& key, int fallback = 0);
   double getDouble(const QString& section, const QString& key, double fallback = 0.0);
@@ -110,6 +119,13 @@ public:
   bool set(const QString& section, const QString& key, const QVariant& value);
   bool patch(const QString& section, const QVariantMap& values);
   bool reset(const QString& section);
+  bool patchState(const QJsonObject& values);
+
+  // Compositor-owned atomic display preview confirm / revert
+  void confirmDisplayPreview();
+  void cancelDisplayPreview();
+  QVariantMap displayPreviewStatus() const;
+  void syncGreeterAsync(std::function<void(bool ok, const QString& error)> callback);
 
   // Lazy native settings-core bridges (zero startup D-Bus/IO overhead!)
   NetworkBridge* network();
@@ -128,10 +144,8 @@ public:
   UpdatesBridge* updates();
   PluginScanner* pluginScanner();
 
-  // Hyprland IPC helpers (throttled variant for slider drag writes)
+  // Hyprland IPC helpers
   QString hyprSocketPath() const;
-  void hyprCommand(const QString& cmd);
-  void hyprCommandThrottled(const QString& key, const QString& cmd);
   void applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform);
   void refreshMonitors();
   const std::vector<MonitorInfo>& monitors() const noexcept { return m_monitors; }
@@ -156,7 +170,6 @@ public:
   void setMonoAudioAsync(bool enabled);
 
   // Accessibility off-thread throttled helpers (avoid GUI-thread GSettings/Hypr IPC stalls)
-  void setA11yCursorSizeAsync(int px);
   void setA11yZoomAsync(double zoom);
 
   // Global desktop appearance (Fonts: sans/serif/mono, Icon Pack, Cursor Theme & Size)
@@ -195,6 +208,8 @@ public:
 
 signals:
   void storeChanged();
+  void keyChanged(const QString& section, const QString& key, const QVariant& value);
+  void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
   void monitorsReady();
   void bluetoothReady();
   void audioDevicesReady();
@@ -206,12 +221,21 @@ signals:
 
 private:
   QVariant getValue(const QString& section, const QString& key);
+  void applyOptimisticAndLocalTheme(const QString& section, const QVariantMap& requested,
+                                    const QJsonObject& applied);
   void syncLocalThemeFromStore();
   void pumpWallpaperApply();
   void pumpDdcWrite();
 
   std::shared_ptr<lerp::kit::UiDispatcher<SettingsBackend>> m_disp;
-  SettingsCore::SettingsStore* m_store = nullptr;
+  SettingsCore::SettingsAdminClient* m_client = nullptr;
+  quint64 m_activeDisplayPreviewId = 0;
+  int m_displayPreviewSecsLeft = 0;
+  QTimer* m_displayPreviewTimer = nullptr;
+  int m_displayConfirmReqId = -1;
+  int m_displayCancelReqId = -1;
+  int m_displayPreCancelReqId = -1;
+  QString m_queuedDisplayPreviewCmd;
   std::unordered_map<std::string, QVariantMap> m_optimistic;
   NetworkBridge* m_network = nullptr;
   BluetoothBridge* m_btBridge = nullptr;
@@ -232,6 +256,7 @@ private:
   mutable QString m_cachedHyprSocket;
   int m_monReqId = -1;
   int m_monApplyReqId = -1;
+  int m_displayStatusReqId = -1;
   std::vector<MonitorInfo> m_monitors;
   BluetoothState m_btState;
   AudioSnapshot m_audioSnap;
@@ -244,10 +269,6 @@ private:
   int m_pendingInVol = -1;
   QTimer* m_balanceTimer = nullptr;
   double m_pendingBalance = 0.0;
-  QTimer* m_hyprThrottleTimer = nullptr;
-  std::unordered_map<std::string, QString> m_pendingHyprCmds;
-  QTimer* m_cursorTimer = nullptr;
-  int m_pendingCursorSize = 24;
   QTimer* m_zoomTimer = nullptr;
   double m_pendingZoom = 1.0;
 

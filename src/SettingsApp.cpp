@@ -65,7 +65,8 @@ public:
     for (int i = 1; i < argc; ++i) {
       if (!argv[i]) continue;
       const QString arg = QString::fromLocal8Bit(argv[i]);
-      if ((arg == QLatin1String("--pane") || arg == QLatin1String("-p")) && i + 1 < argc && argv[i + 1]) {
+      if ((arg == QLatin1String("--pane") || arg == QLatin1String("--page") || arg == QLatin1String("-p"))
+          && i + 1 < argc && argv[i + 1]) {
         startRoute = QString::fromLocal8Bit(argv[++i]);
       } else if (!arg.startsWith(QLatin1Char('-')) && !arg.isEmpty()) {
         startRoute = arg;
@@ -300,7 +301,7 @@ private:
       QVariantMap p;
       p.insert(QStringLiteral("darkMode"), nextDark);
       p.insert(QStringLiteral("appearanceMode"), nextDark ? QStringLiteral("dark") : QStringLiteral("light"));
-      m_backend->patch(QStringLiteral("bar"), p);
+      m_backend->patch(QStringLiteral("appearance"), p);
     });
     m_win->addShortcut(QKeySequence(Qt::Key_Escape), [this]() {
       if (m_searchOpen || !m_searchQuery.isEmpty()) closeSearch();

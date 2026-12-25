@@ -6,41 +6,37 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(LerpKit 1.0 REQUIRED)
-find_package(Qt6 REQUIRED COMPONENTS DBus Qml)
+find_package(Qt6 REQUIRED COMPONENTS DBus)
 
 set(LERP_SETTINGS_CORE_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/../lerp/core/settings-core"
   CACHE PATH "Path to lerp/core/settings-core source tree"
 )
 
-if(NOT EXISTS "${LERP_SETTINGS_CORE_DIR}/src/SettingsStore.h")
+if(NOT EXISTS "${LERP_SETTINGS_CORE_DIR}/src/SettingsClient.h")
   message(FATAL_ERROR
     "Could not find lerp/core/settings-core headers at ${LERP_SETTINGS_CORE_DIR}/src. "
     "Set -DLERP_SETTINGS_CORE_DIR=/path/to/lerp/core/settings-core."
   )
 endif()
 
-set(_qml_base "${CMAKE_INSTALL_PREFIX}/share/lerp/qml/Lerp")
+set(_lib_base "${CMAKE_INSTALL_PREFIX}/lib")
 set(_build_dir "${LERP_SETTINGS_CORE_DIR}/build")
 
-find_library(LERP_SETTINGSCORE_LIB settingscore
-  HINTS "${_qml_base}/Settings" "${_build_dir}"
+find_library(LERP_SETTINGS_CORE_LIB lerp-settings-core
+  HINTS "${_lib_base}" "${_build_dir}"
   NO_DEFAULT_PATH
 )
-find_library(LERP_SYSTEM_LIB lerpsystem
-  HINTS "${_qml_base}/System" "${_build_dir}"
+find_library(LERP_SYSTEM_CORE_LIB lerp-system-core
+  HINTS "${_lib_base}" "${_build_dir}"
   NO_DEFAULT_PATH
 )
-find_library(LERP_SETTINGSBACKEND_LIB lerpsettingsbackend
-  HINTS "${_qml_base}/SettingsBackend" "${_build_dir}"
-  NO_DEFAULT_PATH
-)
-find_library(LERP_PLUGINS_LIB lerpplugins
-  HINTS "${_qml_base}/Plugins" "${_build_dir}"
+find_library(LERP_SYSTEM_BRIDGES_LIB lerp-system-bridges
+  HINTS "${_lib_base}" "${_build_dir}"
   NO_DEFAULT_PATH
 )
 
-foreach(_var LERP_SETTINGSCORE_LIB LERP_SYSTEM_LIB LERP_SETTINGSBACKEND_LIB LERP_PLUGINS_LIB)
+foreach(_var LERP_SETTINGS_CORE_LIB LERP_SYSTEM_CORE_LIB LERP_SYSTEM_BRIDGES_LIB)
   if(NOT ${_var})
     message(FATAL_ERROR
       "Missing settings-core library ${_var}. Build and install lerp/core/settings-core first."
@@ -48,10 +44,9 @@ foreach(_var LERP_SETTINGSCORE_LIB LERP_SYSTEM_LIB LERP_SETTINGSBACKEND_LIB LERP
   endif()
 endforeach()
 
-get_filename_component(_rpath_settings "${LERP_SETTINGSCORE_LIB}" DIRECTORY)
-get_filename_component(_rpath_system "${LERP_SYSTEM_LIB}" DIRECTORY)
-get_filename_component(_rpath_backend "${LERP_SETTINGSBACKEND_LIB}" DIRECTORY)
-get_filename_component(_rpath_plugins "${LERP_PLUGINS_LIB}" DIRECTORY)
+get_filename_component(_rpath_settings "${LERP_SETTINGS_CORE_LIB}" DIRECTORY)
+get_filename_component(_rpath_system "${LERP_SYSTEM_CORE_LIB}" DIRECTORY)
+get_filename_component(_rpath_bridges "${LERP_SYSTEM_BRIDGES_LIB}" DIRECTORY)
 
 lerpkit_add_app(settings
   AUTOMOC_CORE
@@ -72,15 +67,12 @@ lerpkit_add_app(settings
   EXTRA_LIBS
     Lerp::Kit
     Qt6::DBus
-    Qt6::Qml
-    "${LERP_SETTINGSCORE_LIB}"
-    "${LERP_SYSTEM_LIB}"
-    "${LERP_SETTINGSBACKEND_LIB}"
-    "${LERP_PLUGINS_LIB}"
+    "${LERP_SETTINGS_CORE_LIB}"
+    "${LERP_SYSTEM_CORE_LIB}"
+    "${LERP_SYSTEM_BRIDGES_LIB}"
   EXTRA_RPATHS
     "${_rpath_settings}"
     "${_rpath_system}"
-    "${_rpath_backend}"
-    "${_rpath_plugins}"
+    "${_rpath_bridges}"
   DESKTOP_FILES desktop/org.lerp.Settings.desktop
 )
