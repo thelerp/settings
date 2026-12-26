@@ -4,6 +4,9 @@
 #include "BluetoothBridge.h"
 #include "FirewallBridge.h"
 #include "NetworkBridge.h"
+#include "SystemTypes.hpp"
+
+#include <lerp/kit/UI.hpp>
 
 #include <QHostInfo>
 
@@ -63,14 +66,16 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
   connGroup->setVisibleInLayout(false);
   auto* activeIpVal = addValueRow(connGroup, QStringLiteral("IP address"), QStringLiteral("Assigning…"));
 
-  auto* connRight = new FlexItem(FlexDirection::Row);
-  connRight->setAlign(FlexAlign::Center);
-  connRight->setSpacing(Tokens::Space::Sm);
-  connRight->addChild(makeStatusPill(QStringLiteral("Connected"), ColorRole::AccentSubtle, ColorRole::Accent), 0.0);
   auto* detailsBtn = makeActionButton(QStringLiteral("Details…"), ButtonVariant::Utility, {}, Tokens::ControlSize::Sm);
-  connRight->addChild(detailsBtn, 0.0);
   auto* discBtn = makeActionButton(QStringLiteral("Disconnect"), ButtonVariant::Utility, {}, Tokens::ControlSize::Sm);
-  connRight->addChild(discBtn, 0.0);
+  auto* connRight = lerp::kit::ui::HStack()
+                        .align(FlexAlign::Center)
+                        .spacing(Tokens::Space::Sm)
+                        .children(
+                            lerp::kit::ui::Child(makeStatusPill(QStringLiteral("Connected"), ColorRole::AccentSubtle, ColorRole::Accent), 0.0),
+                            lerp::kit::ui::Child(detailsBtn, 0.0),
+                            lerp::kit::ui::Child(discBtn, 0.0))
+                        .get();
   addActionRow(connGroup, QStringLiteral("Connection"), {}, connRight);
 
   // Disabled state card
@@ -109,16 +114,13 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
   });
 
   auto activeSsidPtr = std::make_shared<QString>();
-  QObject::connect(nm, &NetworkBridge::wifiStateReady, ctx.pageScope,
+  QObject::connect(nm, &NetworkBridge::wifiStateInfoReady, ctx.pageScope,
                    [wifiRow, hasDevicePtr, activeSsidPtr, offCard, availGroup, connGroup,
-                    activeIpVal, detailsBtn, discBtn, nm, nav = ctx.navigate](const QVariantMap& st) {
-                     const QString dev = st.value(QStringLiteral("device")).toString();
-                     const bool hasDev = !dev.isEmpty();
+                    detailsBtn, discBtn, nm, nav = ctx.navigate](const lerp::core::WifiStateInfo& st) {
+                     const bool hasDev = !st.device.isEmpty();
                      *hasDevicePtr = hasDev;
-                     const bool enabled = hasDev && st.value(QStringLiteral("enabled"), false).toBool();
-                     const QString ssid = st.value(QStringLiteral("ssid")).toString();
-                     const QString ip = st.value(QStringLiteral("liveIpv4"),
-                                                 st.value(QStringLiteral("ip4"), st.value(QStringLiteral("ip")))).toString();
+                     const bool enabled = hasDev && st.enabled;
+                     const QString& ssid = st.ssid;
                      const bool connected = enabled && !ssid.isEmpty();
                      *activeSsidPtr = connected ? ssid : QString();
 
@@ -130,14 +132,13 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
 
                      connGroup->setVisibleInLayout(connected);
                      if (connected) {
-                       if (!ip.isEmpty()) activeIpVal->setText(ip);
-                       else nm->refreshWifiDetails(ssid);
+                       nm->refreshWifiDetails(ssid);
                        detailsBtn->setOnClick([nav, ssid]() {
                          QVariantMap p;
                          p.insert(QStringLiteral("ssid"), ssid);
                          nav(QStringLiteral("wifi-details"), p);
                        });
-                       const QString uuid = st.value(QStringLiteral("activeUuid")).toString();
+                       const QString& uuid = st.activeUuid;
                        discBtn->setOnClick([nm, id = uuid.isEmpty() ? ssid : uuid]() {
                          nm->activateConnection(id, false);
                        });
@@ -155,8 +156,8 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
                      if (!ip.isEmpty()) activeIpVal->setText(ip);
                    });
 
-  QObject::connect(nm, &NetworkBridge::wifiAccessPointsReady, ctx.pageScope,
-                   [availGroup, scanAction, showApEmpty, nm, ctx](const QVariantList& aps) mutable {
+  QObject::connect(nm, &NetworkBridge::wifiAccessPointsInfoReady, ctx.pageScope,
+                   [availGroup, scanAction, showApEmpty, nm, ctx](const QVector<lerp::core::WifiAccessPointInfo>& aps) mutable {
                      scanAction.setBusy(false, QStringLiteral("Scanning…"), QStringLiteral("Scan"), false);
                      if (aps.isEmpty()) {
                        showApEmpty(QStringLiteral("No wireless networks found"));
@@ -166,46 +167,46 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
                      const int limit = std::min<int>(static_cast<int>(aps.size()), 24);
                      int count = 0;
                      for (int i = 0; i < limit; ++i) {
-                       const QVariantMap ap = aps[i].toMap();
-                       const QString ssid = ap.value(QStringLiteral("ssid")).toString();
+                       const lerp::core::WifiAccessPointInfo& ap = aps[i];
+                       const QString& ssid = ap.ssid;
                        if (ssid.isEmpty()) continue;
-                       const int strength = ap.value(QStringLiteral("signal"),
-                                                     ap.value(QStringLiteral("strength"), 50)).toInt();
-                       const bool active = ap.value(QStringLiteral("active")).toBool();
-                       const bool known = ap.value(QStringLiteral("known")).toBool();
-                       const QString sec = ap.value(QStringLiteral("security")).toString();
-                       const bool secured = !sec.isEmpty() && sec != QLatin1String("--") &&
-                                            sec.compare(QStringLiteral("Open"), Qt::CaseInsensitive) != 0;
+                       const int strength = ap.signal;
+                       const bool active = ap.active;
+                       const bool known = ap.known;
+                       const QString& sec = ap.security;
+                       const bool needsPassword = ap.secure;
+                       const QString secLabel = ap.owe
+                           ? QStringLiteral("Enhanced Open")
+                           : (needsPassword && !sec.isEmpty() && sec != QLatin1String("--")
+                                  ? sec
+                                  : QStringLiteral("Open"));
 
-                       auto* right = new FlexItem(FlexDirection::Row);
-                       right->setAlign(FlexAlign::Center);
-                       right->setSpacing(Tokens::Space::Sm);
-                       if (secured) {
-                         auto* lk = new Icon();
-                         lk->setIcon(IconId::Lock);
-                         lk->setSize(14.0);
-                         lk->setColorRole(ColorRole::TextSubtle);
-                         right->addChild(lk, 0.0);
-                       }
-                       if (active) {
-                         right->addChild(makeStatusPill(QStringLiteral("Active"), ColorRole::AccentSubtle, ColorRole::Accent), 0.0);
-                       } else {
-                         right->addChild(makeActionButton(QStringLiteral("Connect"), ButtonVariant::Utility,
-                                                          [nm, ctx, ssid, known, secured]() mutable {
-                                                            if (known || !secured) {
-                                                              nm->connectWifi(ssid);
-                                                              if (ctx.showToast) ctx.showToast(QStringLiteral("Connecting to %1…").arg(ssid));
-                                                            } else {
-                                                              showWifiPasswordDialog(ctx, ssid);
-                                                            }
-                                                          },
-                                                          Tokens::ControlSize::Sm),
-                                         0.0);
-                       }
+                       auto* right = lerp::kit::ui::HStack()
+                                         .align(FlexAlign::Center)
+                                         .spacing(Tokens::Space::Sm)
+                                         .children(
+                                             lerp::kit::ui::When(needsPassword, []() {
+                                               return lerp::kit::ui::Icon(IconId::Lock)
+                                                   .iconSize(14.0)
+                                                   .color(ColorRole::TextSubtle);
+                                             }),
+                                             lerp::kit::ui::Child(
+                                                 active
+                                                     ? static_cast<QQuickItem*>(makeStatusPill(QStringLiteral("Active"), ColorRole::AccentSubtle, ColorRole::Accent))
+                                                     : static_cast<QQuickItem*>(makeActionButton(QStringLiteral("Connect"), ButtonVariant::Utility,
+                                                                                                 [nm, ctx, ssid, known, needsPassword]() mutable {
+                                                                                                   if (known || !needsPassword) {
+                                                                                                     nm->connectWifi(ssid);
+                                                                                                     if (ctx.showToast) ctx.showToast(QStringLiteral("Connecting to %1…").arg(ssid));
+                                                                                                   } else {
+                                                                                                     showWifiPasswordDialog(ctx, ssid);
+                                                                                                   }
+                                                                                                 },
+                                                                                                 Tokens::ControlSize::Sm)),
+                                                 0.0))
+                                         .get();
 
-                       const QString sub = QStringLiteral("%1 · %2%")
-                                               .arg(secured ? sec : QStringLiteral("Open"))
-                                               .arg(strength);
+                       const QString sub = QStringLiteral("%1 · %2%").arg(secLabel).arg(strength);
                        addActionRow(availGroup, ssid, sub, right, wifiIconForStrength(strength));
                        ++count;
                      }
@@ -373,45 +374,47 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
                 : (d.icon.contains(QStringLiteral("game")) ? IconId::Gamepad : IconId::Bluetooth)));
 
       if (d.paired || d.connected) {
-        auto* right = new FlexItem(FlexDirection::Row);
-        right->setAlign(FlexAlign::Center);
-        right->setSpacing(Tokens::Space::Sm);
-        if (d.connected) {
-          right->addChild(makeStatusPill(QStringLiteral("Connected"), ColorRole::AccentSubtle, ColorRole::Accent), 0.0);
-        }
-        right->addChild(makeActionButton(d.connected ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
-                                         ButtonVariant::Utility,
-                                         [be, p = d.objectPath, c = d.connected]() { be->connectBluetoothDevice(p, !c); },
-                                         Tokens::ControlSize::Sm),
-                        0.0);
         auto* infoBtn = makeIconButton(IconId::Info, [nav = ctx.navigate, d]() {
           QVariantMap props;
-          props.insert(QStringLiteral("path"), d.objectPath);
-          props.insert(QStringLiteral("address"), d.address);
+          props.insert(QStringLiteral("path"), d.path);
+          props.insert(QStringLiteral("address"), d.mac);
           props.insert(QStringLiteral("name"), d.name);
           props.insert(QStringLiteral("trusted"), d.trusted);
           props.insert(QStringLiteral("connected"), d.connected);
-          props.insert(QStringLiteral("battery"), d.batteryPercent);
+          props.insert(QStringLiteral("battery"), d.battery);
           nav(QStringLiteral("bt-device"), props);
         }, Tokens::ControlSize::Sm, 14.0, ButtonVariant::Ghost);
-        right->addChild(infoBtn, 0.0);
-
-        auto* delBtn = makeIconButton(IconId::Trash, [be, p = d.objectPath]() {
+        auto* delBtn = makeIconButton(IconId::Trash, [be, p = d.path]() {
           be->removeBluetoothDevice(p);
         }, Tokens::ControlSize::Sm, 14.0, ButtonVariant::Ghost);
-        right->addChild(delBtn, 0.0);
+
+        auto* right = lerp::kit::ui::HStack()
+                          .align(FlexAlign::Center)
+                          .spacing(Tokens::Space::Sm)
+                          .children(
+                              lerp::kit::ui::When(d.connected, []() {
+                                return lerp::kit::ui::Child(makeStatusPill(QStringLiteral("Connected"), ColorRole::AccentSubtle, ColorRole::Accent), 0.0);
+                              }),
+                              lerp::kit::ui::Child(makeActionButton(d.connected ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
+                                                                    ButtonVariant::Utility,
+                                                                    [be, p = d.path, c = d.connected]() { be->connectBluetoothDevice(p, !c); },
+                                                                    Tokens::ControlSize::Sm),
+                                                   0.0),
+                              lerp::kit::ui::Child(infoBtn, 0.0),
+                              lerp::kit::ui::Child(delBtn, 0.0))
+                          .get();
 
         const QString sub = d.connected
-            ? (d.batteryPercent >= 0 ? QStringLiteral("Connected · %1% battery").arg(d.batteryPercent)
-                                     : QStringLiteral("Connected"))
+            ? (d.battery >= 0 ? QStringLiteral("Connected · %1% battery").arg(d.battery)
+                              : QStringLiteral("Connected"))
             : QStringLiteral("Paired");
-        addActionRow(myGroup, d.name.isEmpty() ? d.address : d.name, sub, right, ic);
+        addActionRow(myGroup, d.name.isEmpty() ? d.mac : d.name, sub, right, ic);
         ++myCount;
       } else if (nearCount < 24) {
         auto* pairBtn = makeActionButton(QStringLiteral("Pair"), ButtonVariant::Utility,
-                                         [be, p = d.objectPath]() { be->pairBluetoothDevice(p); },
+                                         [be, p = d.path]() { be->pairBluetoothDevice(p); },
                                          Tokens::ControlSize::Sm);
-        addActionRow(nearbyGroup, d.name.isEmpty() ? d.address : d.name, d.address, pairBtn, ic);
+        addActionRow(nearbyGroup, d.name.isEmpty() ? d.mac : d.name, d.mac, pairBtn, ic);
         ++nearCount;
       }
     }
@@ -474,12 +477,11 @@ void buildBluetoothDevicePage(FlexItem* root, PageContext& ctx) {
                },
                IconId::Trash);
 
-  QObject::connect(btb, &BluetoothBridge::btInfoReady, ctx.pageScope,
-                   [mac, batLbl, trustSw](const QString& gotMac, const QVariantMap& info) {
+  QObject::connect(btb, &BluetoothBridge::btDeviceInfoReady, ctx.pageScope,
+                   [mac, batLbl, trustSw](const QString& gotMac, const lerp::core::BluetoothDeviceInfo& info) {
                      if (gotMac != mac) return;
-                     trustSw->setChecked(info.value(QStringLiteral("trusted")).toBool());
-                     const int b = info.value(QStringLiteral("battery"), -1).toInt();
-                     if (b >= 0) batLbl->setText(QStringLiteral("%1%").arg(b));
+                     trustSw->setChecked(info.trusted);
+                     if (info.battery >= 0) batLbl->setText(QStringLiteral("%1%").arg(info.battery));
                    });
   if (!mac.isEmpty()) btb->refreshBtInfo(mac);
 }
@@ -504,12 +506,15 @@ void buildNetworkPage(FlexItem* root, PageContext& ctx) {
       },
       IconId::ShieldLock);
 
-  auto* fwMissingMsg = new InlineMessage();
-  fwMissingMsg->setTone(MessageTone::Warning);
-  fwMissingMsg->setTitle(QStringLiteral("No Firewall Backend Detected"));
-  fwMissingMsg->setText(QStringLiteral("Install ufw or firewalld to manage system firewall rules from Settings."));
-  fwMissingMsg->relayout(true);
-  fwMissingMsg->setRevealed(false);
+  auto* fwMissingMsg = lerp::kit::ui::InlineMessage(
+                           QStringLiteral("Install ufw or firewalld to manage system firewall rules from Settings."))
+                           .tone(MessageTone::Warning)
+                           .title(QStringLiteral("No Firewall Backend Detected"))
+                           .also([](InlineMessage* m) {
+                             m->relayout(true);
+                             m->setRevealed(false);
+                           })
+                           .get();
   root->addChild(fwMissingMsg, 0.0);
 
   auto* fwOptsGroup = makeGroup(root, QStringLiteral("Firewall Policies"));
@@ -538,46 +543,48 @@ void buildNetworkPage(FlexItem* root, PageContext& ctx) {
                                 be->setBluetoothPowered(!on);
                               },
                               IconId::Globe);
-  QObject::connect(nm, &NetworkBridge::wifiStateReady, ctx.pageScope, [airRow, be = ctx.backend](const QVariantMap& st) {
-    const bool wifiOn = st.value(QStringLiteral("enabled"), false).toBool();
-    const bool btOn = be->bluetoothState().powered;
-    airRow->setChecked(!wifiOn && !btOn);
-  });
+  QObject::connect(nm, &NetworkBridge::wifiStateInfoReady, ctx.pageScope,
+                   [airRow, be = ctx.backend](const lerp::core::WifiStateInfo& st) {
+                     const bool btOn = be->bluetoothState().powered;
+                     airRow->setChecked(!st.enabled && !btOn);
+                   });
   QObject::connect(ctx.backend, &SettingsBackend::bluetoothReady, ctx.pageScope, [airRow, be = ctx.backend]() {
     if (be->bluetoothState().powered) airRow->setChecked(false);
   });
 
-  QObject::connect(nm, &NetworkBridge::servicesReady, ctx.pageScope, [svcGroup, nm](const QVariantList& svcs) {
-    svcGroup->clearRows();
-    if (svcs.isEmpty()) {
-      addEmptyStatusRow(svcGroup, IconId::Globe, QStringLiteral("No wired network services detected"));
-      return;
-    }
-    for (const QVariant& v : svcs) {
-      const QVariantMap s = v.toMap();
-      const QString name = s.value(QStringLiteral("name")).toString();
-      const QString dev = s.value(QStringLiteral("device")).toString();
-      const QString uuid = s.value(QStringLiteral("uuid")).toString();
-      const QString type = s.value(QStringLiteral("type"), QStringLiteral("network")).toString();
-      const QString ip = s.value(QStringLiteral("ip4"), s.value(QStringLiteral("ip"))).toString();
-      const bool active = s.value(QStringLiteral("active")).toBool() ||
-                          s.value(QStringLiteral("connected")).toBool() ||
-                          s.value(QStringLiteral("state")).toString() == QLatin1String("activated");
+  QObject::connect(nm, &NetworkBridge::servicesInfoReady, ctx.pageScope,
+                   [svcGroup, nm](const QVector<lerp::core::NetworkServiceInfo>& svcs) {
+                     svcGroup->clearRows();
+                     if (svcs.isEmpty()) {
+                       addEmptyStatusRow(svcGroup, IconId::Globe, QStringLiteral("No wired network services detected"));
+                       return;
+                     }
+                     for (const lerp::core::NetworkServiceInfo& s : svcs) {
+                       const QString& name = s.name;
+                       const QString& dev = s.device;
+                       const QString& uuid = s.uuid;
+                       const QString type = s.type.isEmpty() ? QStringLiteral("network") : s.type;
+                       const QString& ip = s.ip;
+                       const bool active = s.active || s.state == QLatin1String("activated");
 
-      auto* right = new FlexItem(FlexDirection::Row);
-      right->setAlign(FlexAlign::Center);
-      right->setSpacing(Tokens::Space::Sm);
-      right->addChild(makeStatusPill(active ? QStringLiteral("Connected") : QStringLiteral("Inactive"),
-                                     active ? ColorRole::AccentSubtle : ColorRole::SurfaceHigh,
-                                     active ? ColorRole::Accent : ColorRole::TextMuted),
-                      0.0);
-      right->addChild(makeActionButton(active ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
-                                       ButtonVariant::Utility,
-                                       [nm, id = uuid.isEmpty() ? name : uuid, active]() {
-                                         nm->activateConnection(id, !active);
-                                       },
-                                       Tokens::ControlSize::Sm),
-                      0.0);
+      auto* right = lerp::kit::ui::HStack()
+                        .align(FlexAlign::Center)
+                        .spacing(Tokens::Space::Sm)
+                        .children(
+                            lerp::kit::ui::Child(
+                                makeStatusPill(active ? QStringLiteral("Connected") : QStringLiteral("Inactive"),
+                                               active ? ColorRole::AccentSubtle : ColorRole::SurfaceHigh,
+                                               active ? ColorRole::Accent : ColorRole::TextMuted),
+                                0.0),
+                            lerp::kit::ui::Child(
+                                makeActionButton(active ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
+                                                 ButtonVariant::Utility,
+                                                 [nm, id = uuid.isEmpty() ? name : uuid, active]() {
+                                                   nm->activateConnection(id, !active);
+                                                 },
+                                                 Tokens::ControlSize::Sm),
+                                0.0))
+                        .get();
       const QString sub = ip.isEmpty()
           ? QStringLiteral("%1 · %2").arg(type, active ? QStringLiteral("Connected") : QStringLiteral("Disconnected"))
           : QStringLiteral("%1 · %2").arg(type, ip);
@@ -646,17 +653,23 @@ void buildVpnPage(FlexItem* root, PageContext& ctx) {
       const QString type = m.value(QStringLiteral("type")).toString();
       const bool active = m.value(QStringLiteral("active")).toBool();
 
-      auto* right = new FlexItem(FlexDirection::Row);
-      right->setAlign(FlexAlign::Center);
-      right->setSpacing(Tokens::Space::Sm);
-      auto* sw = new Switch();
-      sw->setChecked(active);
-      sw->setOnToggled([nm, id = uuid.isEmpty() ? name : uuid](bool on) { nm->activateConnection(id, on); });
-      right->addChild(sw, 0.0);
-      right->addChild(makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility,
-                                       [nm, id = uuid.isEmpty() ? name : uuid]() { nm->deleteConnection(id); },
-                                       Tokens::ControlSize::Sm),
-                      0.0);
+      auto* right = lerp::kit::ui::HStack()
+                        .align(FlexAlign::Center)
+                        .spacing(Tokens::Space::Sm)
+                        .children(
+                            lerp::kit::ui::Switch()
+                                .checked(active)
+                                .onToggled([nm, id = uuid.isEmpty() ? name : uuid](bool on) {
+                                  nm->activateConnection(id, on);
+                                }),
+                            lerp::kit::ui::Child(
+                                makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility,
+                                                 [nm, id = uuid.isEmpty() ? name : uuid]() {
+                                                   nm->deleteConnection(id);
+                                                 },
+                                                 Tokens::ControlSize::Sm),
+                                0.0))
+                        .get();
       addActionRow(vpnGroup, name, type.isEmpty() ? QStringLiteral("VPN") : type, right, IconId::ShieldLock);
     }
   });
