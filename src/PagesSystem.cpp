@@ -5,15 +5,15 @@
 #include "AccountsBridge.h"
 #include "AudioBridge.h"
 #include "FirewallBridge.h"
-#include "PluginScanner.h"
 #include "SecurityBridge.h"
 #include "SystemInfo.h"
 #include "SystemdBridge.h"
 #include "UpdatesBridge.h"
 
+#include <lerp/kit/UI.hpp>
+
 #include <QDir>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include <QFileInfo>
 #include <QPointer>
 #include <QStorageInfo>
 
@@ -27,6 +27,7 @@ using namespace lerp::settings::ui;
 // Lock Screen Page
 void buildLockScreenPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
+  auto& pwr = be->settings().power();
   auto* g1 = makeGroup(root, QStringLiteral("Idle & Sleep Timers"));
 
   const std::vector<QString> lockLabels = {
@@ -34,7 +35,7 @@ void buildLockScreenPage(FlexItem* root, PageContext& ctx) {
       QStringLiteral("10 minutes"), QStringLiteral("15 minutes"), QStringLiteral("30 minutes"),
   };
   const std::vector<int> lockMins = {0, 2, 5, 10, 15, 30};
-  auto findIdx = [&](const std::vector<int>& vals, int cur) {
+  auto findIdx = [](const std::vector<int>& vals, int cur) {
     int best = 0;
     for (int i = 0; i < static_cast<int>(vals.size()); ++i) {
       if (vals[static_cast<std::size_t>(i)] == cur) return i;
@@ -42,54 +43,76 @@ void buildLockScreenPage(FlexItem* root, PageContext& ctx) {
     }
     return best;
   };
-  addComboRow(g1, QStringLiteral("Lock screen after"),
-              QStringLiteral("Automatically lock when idle"), lockLabels,
-              findIdx(lockMins, be->getInt(QStringLiteral("power"), QStringLiteral("idleLockMinutes"), 10)),
-              [be, lockMins](int i) {
-                if (i >= 0 && i < static_cast<int>(lockMins.size())) {
-                  be->set(QStringLiteral("power"), QStringLiteral("idleLockMinutes"), lockMins[static_cast<std::size_t>(i)]);
-                }
-              },
-              IconId::Lock);
-  addComboRow(g1, QStringLiteral("Turn display off after"),
-              QStringLiteral("Blank monitors when idle"), lockLabels,
-              findIdx(lockMins, be->getInt(QStringLiteral("power"), QStringLiteral("idleBlankMinutes"), 20)),
-              [be, lockMins](int i) {
-                if (i >= 0 && i < static_cast<int>(lockMins.size())) {
-                  be->set(QStringLiteral("power"), QStringLiteral("idleBlankMinutes"), lockMins[static_cast<std::size_t>(i)]);
-                }
-              });
-  addComboRow(g1, QStringLiteral("Suspend system after"),
-              QStringLiteral("Enter low-power sleep when idle"), lockLabels,
-              findIdx(lockMins, be->getInt(QStringLiteral("power"), QStringLiteral("idleSuspendMinutes"), 0)),
-              [be, lockMins](int i) {
-                if (i >= 0 && i < static_cast<int>(lockMins.size())) {
-                  be->set(QStringLiteral("power"), QStringLiteral("idleSuspendMinutes"), lockMins[static_cast<std::size_t>(i)]);
-                }
-              });
+  auto* lockCombo = addComboRow(g1, QStringLiteral("Lock screen after"),
+                                QStringLiteral("Automatically lock when idle"), lockLabels,
+                                findIdx(lockMins, pwr.idleLockMinutes.get()),
+                                [&pwr, lockMins](int i) {
+                                  if (i >= 0 && i < static_cast<int>(lockMins.size())) {
+                                    pwr.idleLockMinutes.set(lockMins[static_cast<std::size_t>(i)]);
+                                  }
+                                },
+                                IconId::Lock);
+  pwr.idleLockMinutes.observe(ctx.pageScope, [lockCombo, lockMins, findIdx](int v) {
+    lockCombo->setSelectedIndex(findIdx(lockMins, v));
+  });
+  auto* blankCombo = addComboRow(g1, QStringLiteral("Turn display off after"),
+                                 QStringLiteral("Blank monitors when idle"), lockLabels,
+                                 findIdx(lockMins, pwr.idleBlankMinutes.get()),
+                                 [&pwr, lockMins](int i) {
+                                   if (i >= 0 && i < static_cast<int>(lockMins.size())) {
+                                     pwr.idleBlankMinutes.set(lockMins[static_cast<std::size_t>(i)]);
+                                   }
+                                 });
+  pwr.idleBlankMinutes.observe(ctx.pageScope, [blankCombo, lockMins, findIdx](int v) {
+    blankCombo->setSelectedIndex(findIdx(lockMins, v));
+  });
+  auto* suspendCombo = addComboRow(g1, QStringLiteral("Suspend system after"),
+                                   QStringLiteral("Enter low-power sleep when idle"), lockLabels,
+                                   findIdx(lockMins, pwr.idleSuspendMinutes.get()),
+                                   [&pwr, lockMins](int i) {
+                                     if (i >= 0 && i < static_cast<int>(lockMins.size())) {
+                                       pwr.idleSuspendMinutes.set(lockMins[static_cast<std::size_t>(i)]);
+                                     }
+                                   });
+  pwr.idleSuspendMinutes.observe(ctx.pageScope, [suspendCombo, lockMins, findIdx](int v) {
+    suspendCombo->setSelectedIndex(findIdx(lockMins, v));
+  });
 
   auto* g2 = makeGroup(root, QStringLiteral("Clock & Media"));
   const std::vector<QString> styles = {QStringLiteral("Glass"), QStringLiteral("Solid")};
   const std::vector<QString> styleKeys = {QStringLiteral("glass"), QStringLiteral("solid")};
-  const QString curStyle = be->getString(QStringLiteral("power"), QStringLiteral("lockClockMaterial"), QStringLiteral("glass"));
+  const QString curStyle = pwr.lockClockMaterial.get().isEmpty()
+                               ? QStringLiteral("glass")
+                               : pwr.lockClockMaterial.get();
   int stIdx = 0;
   for (int i = 0; i < static_cast<int>(styleKeys.size()); ++i) {
     if (styleKeys[static_cast<std::size_t>(i)] == curStyle) stIdx = i;
   }
-  addComboRow(g2, QStringLiteral("Clock material"), {}, styles, stIdx, [be, styleKeys](int i) {
+  auto* matCombo = addComboRow(g2, QStringLiteral("Clock material"), {}, styles, stIdx, [&pwr, styleKeys](int i) {
     if (i >= 0 && i < static_cast<int>(styleKeys.size())) {
-      be->set(QStringLiteral("power"), QStringLiteral("lockClockMaterial"), styleKeys[static_cast<std::size_t>(i)]);
+      pwr.lockClockMaterial.set(styleKeys[static_cast<std::size_t>(i)]);
     }
   }, IconId::Clock);
-  addSwitchRow(g2, QStringLiteral("Show Now Playing media"), {},
-               be->getBool(QStringLiteral("power"), QStringLiteral("lockShowMedia"), true),
-               [be](bool on) { be->set(QStringLiteral("power"), QStringLiteral("lockShowMedia"), on); });
-  addSwitchRow(g2, QStringLiteral("Album art backdrop"), {},
-               be->getBool(QStringLiteral("power"), QStringLiteral("lockArtBackground"), true),
-               [be](bool on) { be->set(QStringLiteral("power"), QStringLiteral("lockArtBackground"), on); });
-  addSwitchRow(g2, QStringLiteral("Allow playback controls while locked"), {},
-               be->getBool(QStringLiteral("power"), QStringLiteral("lockAllowControls"), false),
-               [be](bool on) { be->set(QStringLiteral("power"), QStringLiteral("lockAllowControls"), on); });
+  pwr.lockClockMaterial.observe(ctx.pageScope, [matCombo, styleKeys](const QString& cur) {
+    for (int i = 0; i < static_cast<int>(styleKeys.size()); ++i) {
+      if (styleKeys[static_cast<std::size_t>(i)] == cur) {
+        matCombo->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Now Playing media"))
+          .bindChecked(SettingsCore::bind(pwr.lockShowMedia, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Album art backdrop"))
+          .bindChecked(SettingsCore::bind(pwr.lockArtBackground, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Allow playback controls while locked"))
+          .bindChecked(SettingsCore::bind(pwr.lockAllowControls, ctx.pageScope))
+          .get());
 
   auto* g3 = makeGroup(root, QStringLiteral("Login Screen"));
   auto syncBtnPtr = std::make_shared<QPointer<Button>>();
@@ -122,12 +145,15 @@ void buildPrivacyPage(FlexItem* root, PageContext& ctx) {
   auto* g2 = makeGroup(root, QStringLiteral("Portal App Permissions"));
   addLoadingRow(g2, QStringLiteral("Reading xdg-desktop-portal permissions…"));
 
-  auto* emptyPermMsg = new InlineMessage();
-  emptyPermMsg->setTone(MessageTone::Info);
-  emptyPermMsg->setTitle(QStringLiteral("No Granted Portal Permissions"));
-  emptyPermMsg->setText(QStringLiteral("Sandboxed applications prompt before accessing camera, microphone, or location."));
-  emptyPermMsg->relayout(true);
-  emptyPermMsg->setRevealed(false);
+  auto* emptyPermMsg = lerp::kit::ui::InlineMessage(
+                           QStringLiteral("Sandboxed applications prompt before accessing camera, microphone, or location."))
+                           .tone(MessageTone::Info)
+                           .title(QStringLiteral("No Granted Portal Permissions"))
+                           .also([](InlineMessage* m) {
+                             m->relayout(true);
+                             m->setRevealed(false);
+                           })
+                           .get();
   root->addChild(emptyPermMsg, 0.0);
 
   QObject::connect(sec, &SecurityBridge::privacyReady, ctx.pageScope,
@@ -182,16 +208,13 @@ void buildUsersPage(FlexItem* root, PageContext& ctx) {
   const QString curUser = SettingsBackend::currentUserName();
 
   auto* g1 = makeGroup(root, QStringLiteral("Current Account"));
-  auto* curAvatar = new Avatar();
-  curAvatar->setSize(Tokens::ControlSize::HeroBtn);
-  curAvatar->setText(curUser);
-  auto* rolePill = new Chip();
-  rolePill->setText(QStringLiteral("Checking…"));
-  auto* accountRow = new ActionRow();
-  accountRow->setTitle(curUser);
-  accountRow->setSubtitle(QStringLiteral("@") + curUser);
-  accountRow->addPrefix(curAvatar);
-  accountRow->addSuffix(rolePill);
+  Avatar* curAvatar = nullptr;
+  Chip* rolePill = nullptr;
+  auto* accountRow = lerp::kit::ui::ActionRow(curUser)
+                         .subtitle(QStringLiteral("@") + curUser)
+                         .prefix(lerp::kit::ui::Avatar(curUser, Tokens::ControlSize::HeroBtn).ref(curAvatar))
+                         .suffix(lerp::kit::ui::Chip(QStringLiteral("Checking…")).ref(rolePill))
+                         .get();
   g1->addRow(accountRow);
 
   addActionRow(g1, QStringLiteral("Login password"),
@@ -229,14 +252,11 @@ void buildUsersPage(FlexItem* root, PageContext& ctx) {
                          accountRow->setSubtitle(QStringLiteral("@") + uname);
                          rolePill->setText(admin ? QStringLiteral("Administrator") : QStringLiteral("Standard"));
                        }
-                       auto* av = new Avatar();
-                       av->setSize(Tokens::ControlSize::Md);
-                       av->setText(display);
-                       auto* row = new ActionRow();
-                       row->setTitle(display);
-                       row->setSubtitle(QStringLiteral("@") + uname);
-                       row->addPrefix(av);
-                       row->addSuffix(makeStatusPill(admin ? QStringLiteral("Admin") : QStringLiteral("Standard")));
+                       auto* row = lerp::kit::ui::ActionRow(display)
+                                       .subtitle(QStringLiteral("@") + uname)
+                                       .prefix(lerp::kit::ui::Avatar(display, Tokens::ControlSize::Md))
+                                       .suffix(makeStatusPill(admin ? QStringLiteral("Admin") : QStringLiteral("Standard")))
+                                       .get();
                        g2->addRow(row);
                        ++count;
                      }
@@ -263,23 +283,24 @@ void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
   auto* a11y = be->a11y();
   auto* audio = be->audio();
 
+  auto& s = be->settings();
   auto* g1 = makeGroup(root, QStringLiteral("Vision"));
-  addSwitchRow(g1, QStringLiteral("High contrast"),
-               QStringLiteral("Pure black and white surfaces with sharper control boundaries"),
-               be->getBool(QStringLiteral("appearance"), QStringLiteral("highContrast"), false),
-               [be](bool on) { be->set(QStringLiteral("appearance"), QStringLiteral("highContrast"), on); },
-               IconId::Contrast);
-  addSwitchRow(g1, QStringLiteral("Reduce transparency"),
-               QStringLiteral("Replace frosted blur with solid opaque surfaces"),
-               be->getBool(QStringLiteral("glass"), QStringLiteral("reduceTransparency"), false),
-               [be](bool on) { be->set(QStringLiteral("glass"), QStringLiteral("reduceTransparency"), on); });
-  addSwitchRow(g1, QStringLiteral("Reduce motion"),
-               QStringLiteral("Disable smooth animations and window transitions"),
-               be->getBool(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), false),
-               [be](bool on) {
-                 be->set(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), on);
-                 Theme::instance().setReduceMotion(on);
-               });
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("High contrast"))
+          .subtitle(QStringLiteral("Pure black and white surfaces with sharper control boundaries"))
+          .icon(IconId::Contrast, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(s.appearance().highContrast, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Reduce transparency"))
+          .subtitle(QStringLiteral("Replace frosted blur with solid opaque surfaces"))
+          .bindChecked(SettingsCore::bind(s.glass().reduceTransparency, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Reduce motion"))
+          .subtitle(QStringLiteral("Disable smooth animations and window transitions"))
+          .bindChecked(SettingsCore::bind(s.appearance().reduceMotion, ctx.pageScope))
+          .get());
   const int curCursorSz = std::clamp(be->currentCursorSize(), 18, 64);
   addNativeSliderRow(
       g1, QStringLiteral("Cursor size"), {}, 18, 64, 2, curCursorSz, QStringLiteral(" px"), 0,
@@ -331,32 +352,30 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
   auto* upd = be->updates();
 
   // Compact device identity banner card (native Card)
-  auto* idRow = new FlexItem(FlexDirection::Row);
-  idRow->setAlign(FlexAlign::Center);
-  idRow->setSpacing(Tokens::Space::Md);
-  idRow->addChild(makeHeroIconBox(IconId::Monitor, Tokens::ControlSize::Header, 22.0), 0.0);
-
-  auto* idCol = new FlexItem(FlexDirection::Column);
-  idCol->setSpacing(Tokens::Space::Xxs);
-  auto* hostLbl = new Label();
-  hostLbl->setText(QStringLiteral("Lerp Workstation"));
-  hostLbl->setFontSize(Tokens::Type::Title);
-  hostLbl->setFontWeight(QFont::DemiBold);
-  hostLbl->setColorRole(ColorRole::Text);
-  hostLbl->setElide(TextElide::Right);
-  idCol->addChild(hostLbl, 0.0);
-
-  auto* osSubLbl = new Label();
-  osSubLbl->setText(QStringLiteral("Linux"));
-  osSubLbl->setFontSize(Tokens::Type::BodySm);
-  osSubLbl->setColorRole(ColorRole::TextMuted);
-  osSubLbl->setElide(TextElide::Right);
-  idCol->addChild(osSubLbl, 0.0);
-  idRow->addChild(idCol, 1.0);
-
-  auto* memChip = new Chip();
-  memChip->setText(QStringLiteral("Linux"));
-  idRow->addChild(memChip, 0.0);
+  Label* hostLbl = nullptr;
+  Label* osSubLbl = nullptr;
+  Chip* memChip = nullptr;
+  auto* idRow = lerp::kit::ui::HStack()
+                    .align(FlexAlign::Center)
+                    .spacing(Tokens::Space::Md)
+                    .children(
+                        lerp::kit::ui::Child(makeHeroIconBox(IconId::Monitor, Tokens::ControlSize::Header, 22.0), 0.0),
+                        lerp::kit::ui::VStack()
+                            .spacing(Tokens::Space::Xxs)
+                            .children(
+                                lerp::kit::ui::Text(QStringLiteral("Lerp Workstation"))
+                                    .font(Tokens::Type::Title, QFont::DemiBold)
+                                    .color(ColorRole::Text)
+                                    .elide(TextElide::Right)
+                                    .ref(hostLbl),
+                                lerp::kit::ui::Text(QStringLiteral("Linux"))
+                                    .fontSize(Tokens::Type::BodySm)
+                                    .color(ColorRole::TextMuted)
+                                    .elide(TextElide::Right)
+                                    .ref(osSubLbl))
+                            .grow(1.0),
+                        lerp::kit::ui::Chip(QStringLiteral("Linux")).ref(memChip))
+                    .get();
   makeContentCard(root, idRow);
 
   // Hardware & Storage
@@ -365,39 +384,43 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
   auto* gpuVal = addValueRow(hwGroup, QStringLiteral("Graphics"), QStringLiteral("Detecting…"));
   auto* memVal = addValueRow(hwGroup, QStringLiteral("Memory"), QStringLiteral("—"));
 
-  auto* diskBody = new FlexItem(FlexDirection::Column);
-  diskBody->setSpacing(Tokens::Space::Sm);
-  auto* diskTop = new FlexItem(FlexDirection::Row);
-  diskTop->setAlign(FlexAlign::Center);
-  auto* diskTitle = new Label();
-  diskTitle->setText(QStringLiteral("System Volume"));
-  diskTitle->setFontSize(Tokens::Type::BodySm);
-  diskTitle->setFontWeight(QFont::Medium);
-  diskTitle->setColorRole(ColorRole::Text);
-  diskTop->addChild(diskTitle, 1.0);
-  auto* diskAvail = new Label();
-  diskAvail->setText(QStringLiteral("Reading…"));
-  diskAvail->setFontSize(Tokens::Type::Label);
-  diskAvail->setColorRole(ColorRole::TextMuted);
-  diskAvail->setTextAlign(TextAlign::End);
-  diskTop->addChild(diskAvail, 0.0);
-  diskBody->addChild(diskTop, 0.0);
-
-  auto* diskBar = new ProgressBar();
-  diskBar->setBarHeight(6.0);
+  Label* diskTitle = nullptr;
+  Label* diskAvail = nullptr;
+  ProgressBar* diskBar = nullptr;
+  double diskRatio = 0.4;
+  bool hasRootVol = false;
   {
     const QStorageInfo rootVol = QStorageInfo::root();
     if (rootVol.isValid() && rootVol.bytesTotal() > 0) {
-      const double ratio = std::clamp(
+      hasRootVol = true;
+      diskRatio = std::clamp(
           1.0 - static_cast<double>(rootVol.bytesAvailable()) / static_cast<double>(rootVol.bytesTotal()),
           0.0, 1.0);
-      diskBar->setFraction(ratio);
-      diskBar->setColorRole(ratio > 0.85 ? ColorRole::Danger : ColorRole::Accent);
-    } else {
-      diskBar->setFraction(0.4);
     }
   }
-  diskBody->addChild(diskBar, 0.0);
+  auto* diskBody = lerp::kit::ui::VStack()
+                       .spacing(Tokens::Space::Sm)
+                       .children(
+                           lerp::kit::ui::HStack()
+                               .align(FlexAlign::Center)
+                               .children(
+                                   lerp::kit::ui::Text(QStringLiteral("System Volume"))
+                                       .font(Tokens::Type::BodySm, QFont::Medium)
+                                       .color(ColorRole::Text)
+                                       .ref(diskTitle)
+                                       .grow(1.0),
+                                   lerp::kit::ui::Text(QStringLiteral("Reading…"))
+                                       .fontSize(Tokens::Type::Label)
+                                       .color(ColorRole::TextMuted)
+                                       .align(TextAlign::End)
+                                       .ref(diskAvail)),
+                           lerp::kit::ui::ProgressBar(diskRatio)
+                               .barHeight(6.0)
+                               .also([hasRootVol, diskRatio](ProgressBar* b) {
+                                 if (hasRootVol) b->setColorRole(diskRatio > 0.85 ? ColorRole::Danger : ColorRole::Accent);
+                               })
+                               .ref(diskBar))
+                       .get();
   makeContentCard(root, diskBody);
 
   // Software & Updates
@@ -412,7 +435,7 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
     upd->checkAll(false);
   });
   auto* osRowVal = addValueRow(swGroup, QStringLiteral("Operating System"), QStringLiteral("Linux"));
-  auto* compVal = addValueRow(swGroup, QStringLiteral("Compositor & Shell"), QStringLiteral("Hyprlerp · Quicklerp"));
+  auto* compVal = addValueRow(swGroup, QStringLiteral("Compositor & Shell"), QStringLiteral("Hyprlerp · Lerp Shell"));
 
   // Date, Time & Language
   auto* sysGroup = makeGroup(root, QStringLiteral("Date, Time & Language"));
@@ -420,23 +443,34 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                               QStringLiteral("Synchronize system clock via NTP"), true,
                               [sd](bool on) { sd->setNtp(on); }, IconId::Clock);
 
+  auto& s = be->settings();
+  auto& sys = s.system();
   const std::vector<QString> langLabels = {
       QStringLiteral("System Default"), QStringLiteral("English"), QStringLiteral("Русский"), QStringLiteral("Español"),
   };
   const std::vector<QString> langCodes = {QStringLiteral("auto"), QStringLiteral("en"), QStringLiteral("ru"), QStringLiteral("es")};
-  const QString curLang = be->getString(QStringLiteral("system"), QStringLiteral("language"), QStringLiteral("auto"));
+  const QString curLang = sys.language.get().isEmpty() ? QStringLiteral("auto") : sys.language.get();
   int lIdx = 0;
   for (int i = 0; i < 4; ++i) {
     if (langCodes[static_cast<std::size_t>(i)] == curLang) lIdx = i;
   }
-  addComboRow(sysGroup, QStringLiteral("Interface language"), {}, langLabels, lIdx, [be, langCodes](int i) {
+  auto* langCombo = addComboRow(sysGroup, QStringLiteral("Interface language"), {}, langLabels, lIdx, [&sys, langCodes](int i) {
     if (i >= 0 && i < static_cast<int>(langCodes.size())) {
-      be->set(QStringLiteral("system"), QStringLiteral("language"), langCodes[static_cast<std::size_t>(i)]);
+      sys.language.set(langCodes[static_cast<std::size_t>(i)]);
     }
   }, IconId::Globe);
-  addSwitchRow(sysGroup, QStringLiteral("Week starts on Monday"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("weekStartsMonday"), false),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("weekStartsMonday"), on); });
+  sys.language.observe(ctx.pageScope, [langCombo, langCodes](const QString& cur) {
+    for (int i = 0; i < static_cast<int>(langCodes.size()); ++i) {
+      if (langCodes[static_cast<std::size_t>(i)] == cur) {
+        langCombo->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
+  sysGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Week starts on Monday"))
+          .bindChecked(SettingsCore::bind(s.bar().weekStartsMonday, ctx.pageScope))
+          .get());
 
   // Sharing Group (populated dynamically when systemd reports SSH/SMB units)
   auto* shareGroup = makeGroup(root, QStringLiteral("Sharing"));
@@ -481,14 +515,6 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                        if (id != QLatin1String("reset")) return;
                        be->reset(QStringLiteral("appearance"));
                        be->reset(QStringLiteral("glass"));
-                       Theme::instance().setDark(true);
-                       Theme::instance().clearAccentOverride();
-                       Theme::instance().setFontFamily(QStringLiteral("Inter"));
-                       Theme::instance().setSerifFontFamily(QStringLiteral("Noto Serif"));
-                       Theme::instance().setMonoFontFamily(QStringLiteral("JetBrains Mono"));
-                       Theme::instance().setReduceMotion(false);
-                       Theme::instance().setHighContrast(false);
-                       Theme::instance().setReduceTransparency(false);
                        if (toast) toast(QStringLiteral("Appearance reset to defaults"));
                      },
                  });
@@ -516,9 +542,14 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                      if (!ds.isEmpty()) diskAvail->setText(ds);
 
                      const QString hyprV = kv.value(QStringLiteral("hyprland")).toString();
-                     const QString qsV = kv.value(QStringLiteral("quickshell")).toString();
-                     if (!hyprV.isEmpty() || !qsV.isEmpty()) {
-                       compVal->setText(QStringLiteral("Hyprlerp %1 · Quicklerp %2").arg(hyprV, qsV));
+                     const QString shellV = kv.value(QStringLiteral("shell")).toString();
+                     if (!hyprV.isEmpty() || !shellV.isEmpty()) {
+                       QStringList parts;
+                       parts.append(hyprV.isEmpty() ? QStringLiteral("Hyprlerp")
+                                                    : QStringLiteral("Hyprlerp %1").arg(hyprV));
+                       parts.append(shellV.isEmpty() ? QStringLiteral("Lerp Shell")
+                                                     : QStringLiteral("Lerp Shell %1").arg(shellV));
+                       compVal->setText(parts.join(QStringLiteral(" · ")));
                      }
                    });
 
@@ -578,7 +609,7 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
 }
 
 // Login Items Sub-Page
-void buildLoginItemsPage(FlexItem* root, PageContext& ctx) {
+void buildLoginItemsPage(FlexItem* root, PageContext& /*ctx*/) {
   const QDir dir(QDir::homePath() + QStringLiteral("/.config/autostart"));
   const QFileInfoList files = dir.exists()
       ? dir.entryInfoList({QStringLiteral("*.desktop")}, QDir::Files | QDir::Readable, QDir::Name)
@@ -597,7 +628,6 @@ void buildLoginItemsPage(FlexItem* root, PageContext& ctx) {
   addValueRow(svcGroup, QStringLiteral("lerp-settingsd.service"), QStringLiteral("Headless single-writer settings daemon"));
   addValueRow(svcGroup, QStringLiteral("lerpkit-pool.service"), QStringLiteral("Pre-warmed C++23 app pool"));
   addValueRow(svcGroup, QStringLiteral("xdg-desktop-portal-lerp"), QStringLiteral("XDG Settings v2, FileChooser & screen portal"));
-  Q_UNUSED(ctx);
 }
 
 // Configuration Health / Diagnostics Sub-Page
@@ -612,10 +642,11 @@ void buildDiagnosticsPage(FlexItem* root, PageContext& ctx) {
 
   const QVariantList diags = be->storeDiagnostics();
   if (diags.isEmpty()) {
-    auto* okMsg = new InlineMessage();
-    okMsg->setTone(MessageTone::Positive);
-    okMsg->setTitle(QStringLiteral("Settings Store Healthy"));
-    okMsg->setText(QStringLiteral("lerp-settingsd is online and config.json is writable."));
+    auto* okMsg = lerp::kit::ui::InlineMessage(
+                      QStringLiteral("lerp-settingsd is online and config.json is writable."))
+                      .tone(MessageTone::Positive)
+                      .title(QStringLiteral("Settings Store Healthy"))
+                      .get();
     root->addChild(okMsg, 0.0);
   } else {
     bool hasError = false;
@@ -623,14 +654,15 @@ void buildDiagnosticsPage(FlexItem* root, PageContext& ctx) {
       if (item.toMap().value(QStringLiteral("severity")).toString() == QLatin1String("error"))
         hasError = true;
     }
-    auto* warnMsg = new InlineMessage();
-    warnMsg->setTone(hasError ? MessageTone::Danger : MessageTone::Warning);
-    warnMsg->setTitle(hasError
-                          ? QStringLiteral("Settings Store Unavailable or Write-Blocked")
-                          : QStringLiteral("%1 Validation Notice%2")
-                                .arg(diags.size())
-                                .arg(diags.size() == 1 ? QString() : QStringLiteral("s")));
-    warnMsg->setText(diags.first().toMap().value(QStringLiteral("message")).toString());
+    auto* warnMsg = lerp::kit::ui::InlineMessage(
+                        diags.first().toMap().value(QStringLiteral("message")).toString())
+                        .tone(hasError ? MessageTone::Danger : MessageTone::Warning)
+                        .title(hasError
+                                   ? QStringLiteral("Settings Store Unavailable or Write-Blocked")
+                                   : QStringLiteral("%1 Validation Notice%2")
+                                         .arg(diags.size())
+                                         .arg(diags.size() == 1 ? QString() : QStringLiteral("s")))
+                        .get();
     root->addChild(warnMsg, 0.0);
 
     auto* g2 = makeGroup(root, QStringLiteral("Diagnostic Notices"));
@@ -640,59 +672,6 @@ void buildDiagnosticsPage(FlexItem* root, PageContext& ctx) {
                   d.value(QStringLiteral("message")).toString());
     }
   }
-}
-
-// Plugins Page
-void buildPluginsPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
-  auto* scanner = be->pluginScanner();
-
-  auto* emptyCard = makeStatusCard(
-      root, IconId::Plugins, QStringLiteral("No Plugins Installed"),
-      QStringLiteral("Drop plugin folders containing manifest.json into ~/.local/share/lerp/plugins."));
-  emptyCard->setVisibleInLayout(false);
-
-  auto* group = makeGroup(root, QStringLiteral("Installed Plugins"));
-  addLoadingRow(group, QStringLiteral("Scanning installed plugins…"));
-
-  auto foundPtr = std::make_shared<QVariantList>();
-  QObject::connect(scanner, &PluginScanner::entry, ctx.pageScope, [foundPtr](const QString& jsonStr) {
-    const QJsonDocument doc = QJsonDocument::fromJson(jsonStr.toUtf8());
-    if (doc.isObject()) foundPtr->append(doc.object().toVariantMap());
-  });
-  QObject::connect(scanner, &PluginScanner::finished, ctx.pageScope, [group, emptyCard, be, foundPtr]() {
-    group->clearRows();
-    QStringList disabled = be->getStringList(QStringLiteral("plugins"), QStringLiteral("disabled"));
-    int count = 0;
-    for (const QVariant& v : *foundPtr) {
-      const QVariantMap m = v.toMap();
-      const QString id = m.value(QStringLiteral("id")).toString();
-      if (id.isEmpty()) continue;
-      const QString name = m.value(QStringLiteral("name"), id).toString();
-      const QString desc = m.value(QStringLiteral("description")).toString();
-      const bool enabled = !disabled.contains(id);
-      addSwitchRow(group, name, desc.isEmpty() ? id : desc, enabled,
-                   [be, id](bool on) {
-                     QStringList dis = be->getStringList(QStringLiteral("plugins"), QStringLiteral("disabled"));
-                     if (on) dis.removeAll(id);
-                     else if (!dis.contains(id)) dis.append(id);
-                     be->set(QStringLiteral("plugins"), QStringLiteral("disabled"), dis);
-                   },
-                   IconId::Plugins);
-      ++count;
-    }
-    if (count == 0) {
-      group->setVisibleInLayout(false);
-      emptyCard->setVisibleInLayout(true);
-    } else {
-      group->setVisibleInLayout(true);
-      emptyCard->setVisibleInLayout(false);
-    }
-  });
-
-  const QString userRoot = QDir::homePath() + QStringLiteral("/.local/share/lerp/plugins");
-  const QString builtinRoot = QDir::homePath() + QStringLiteral("/.local/share/lerp/qml/Lerp/Plugins");
-  scanner->scan(userRoot, builtinRoot);
 }
 
 } // namespace lerp::settings
