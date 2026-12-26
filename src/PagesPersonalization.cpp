@@ -1,6 +1,9 @@
 #include "SettingsPages.hpp"
 #include "SettingsUiHelpers.hpp"
 
+#include <lerp/core/ReactiveSettings.hpp>
+#include <lerp/kit/UI.hpp>
+
 #include <QFileInfo>
 #include <QPainter>
 #include <QPainterPath>
@@ -223,30 +226,30 @@ struct MiniDesktopCardHandle {
 
 MiniDesktopCardHandle buildMiniDesktopCard(const QString& label, const QString& modeId, bool selected,
                                            std::function<void()> onSelect) {
-  auto* outer = new FlexItem(FlexDirection::Column);
-  outer->setSpacing(Tokens::Space::Sm);
-  outer->setAlign(FlexAlign::Stretch);
-
-  auto* ring = new FlexItem(FlexDirection::Row);
-  ring->setFixedHeight(100.0);
-  ring->setPadding(Tokens::Space::Xs, Tokens::Space::Xs);
-  ring->setBackground(ColorRole::Transparent, Tokens::Radius::Card);
-  ring->setBorder(selected ? ColorRole::Accent : ColorRole::Transparent, Tokens::Border::Ring);
-  ring->setOnClick(std::move(onSelect));
-
   auto* mini = new MiniDesktopItem(modeId, selected);
-  ring->addChild(mini, 1.0);
-  outer->addChild(ring, 0.0);
+  FlexItem* ring = nullptr;
+  Label* lbl = nullptr;
 
-  auto* lbl = new Label();
-  lbl->setText(label);
-  lbl->setFontSize(Tokens::Type::BodySm);
-  lbl->setFontWeight(selected ? QFont::Medium : QFont::Normal);
-  lbl->setColorRole(selected ? ColorRole::Text : ColorRole::TextMuted);
-  auto* lblWrap = new FlexItem(FlexDirection::Row);
-  lblWrap->setPadding(Tokens::Space::None, Tokens::Space::Xs);
-  lblWrap->addChild(lbl, 0.0);
-  outer->addChild(lblWrap, 0.0);
+  auto* outer = lerp::kit::ui::VStack()
+                    .spacing(Tokens::Space::Sm)
+                    .align(FlexAlign::Stretch)
+                    .children(
+                        lerp::kit::ui::HStack()
+                            .fixedHeight(100.0)
+                            .padding(Tokens::Space::Xs, Tokens::Space::Xs)
+                            .bg(ColorRole::Transparent, Tokens::Radius::Card)
+                            .border(selected ? ColorRole::Accent : ColorRole::Transparent, Tokens::Border::Ring)
+                            .onClick(std::move(onSelect))
+                            .children(lerp::kit::ui::Child(mini, 1.0))
+                            .ref(ring),
+                        lerp::kit::ui::HStack()
+                            .padding(Tokens::Space::None, Tokens::Space::Xs)
+                            .children(
+                                lerp::kit::ui::Text(label)
+                                    .font(Tokens::Type::BodySm, selected ? QFont::Medium : QFont::Normal)
+                                    .color(selected ? ColorRole::Text : ColorRole::TextMuted)
+                                    .ref(lbl)))
+                    .get();
   return {outer, ring, mini, lbl};
 }
 
@@ -389,13 +392,13 @@ private:
 // Appearance Page
 void buildAppearancePage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
+  auto& s = be->settings();
   const bool isDark = Theme::instance().isDark();
-  const QString curMode = be->getString(QStringLiteral("appearance"), QStringLiteral("appearanceMode"),
-                                        isDark ? QStringLiteral("dark") : QStringLiteral("light"));
+  const QString rawMode = s.appearance().appearanceMode.get();
+  const QString curMode = rawMode.isEmpty() ? (isDark ? QStringLiteral("dark") : QStringLiteral("light")) : rawMode;
 
   // Card 1: Interface Theme (Dark | Light | System) - native Card, in-place selection update
-  auto* modeRow = new FlexItem(FlexDirection::Row);
-  modeRow->setSpacing(Tokens::Space::Md);
+  auto* modeRow = lerp::kit::ui::HStack().spacing(Tokens::Space::Md).get();
 
   auto modeCards = std::make_shared<std::vector<MiniDesktopCardHandle>>();
   auto colorRowPtr = std::make_shared<ColorRow*>(nullptr);
@@ -454,32 +457,35 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
     accentSwatches.emplace_back(accentHexForTheme(acc, isDark));
   }
 
-  auto* colorRow = new ColorRow();
+  ColorRow* colorRow = nullptr;
+  colorRow = lerp::kit::ui::ColorRow(QStringLiteral("Accent color"))
+                 .icon(IconId::Palette, ColorRole::TextMuted)
+                 .subtitle(activeAccentDisplayName(activeAccentColor))
+                 .colors(accentSwatches)
+                 .selectedIndex(activeAccentIndex(activeAccentColor))
+                 .ref(colorRow)
+                 .also([&s](ColorRow* cr) {
+                   cr->setOnSelected([&s, cr](int idx, const QColor&) {
+                     if (idx < 0 || idx >= static_cast<int>(std::size(kAccents))) return;
+                     const auto& acc = kAccents[idx];
+                     const QString key = QString::fromLatin1(acc.key);
+                     const QString hex = accentHexForTheme(acc, Theme::instance().isDark());
+                     cr->setSubtitle(QString::fromLatin1(acc.name));
+                     if (key == QLatin1String("scarlet")) {
+                       s.appearance().accent.set(QString());
+                     } else {
+                       s.appearance().accent.set(hex);
+                     }
+                   });
+                 })
+                 .get();
   *colorRowPtr = colorRow;
-  colorRow->setIcon(IconId::Palette, ColorRole::TextMuted);
-  colorRow->setTitle(QStringLiteral("Accent color"));
-  colorRow->setSubtitle(activeAccentDisplayName(activeAccentColor));
-  colorRow->setColors(accentSwatches);
-  colorRow->setSelectedIndex(activeAccentIndex(activeAccentColor));
-  colorRow->setOnSelected([be, colorRow](int idx, const QColor&) {
-    if (idx < 0 || idx >= static_cast<int>(std::size(kAccents))) return;
-    const auto& acc = kAccents[idx];
-    const QString key = QString::fromLatin1(acc.key);
-    const QString hex = accentHexForTheme(acc, Theme::instance().isDark());
-    colorRow->setSubtitle(QString::fromLatin1(acc.name));
-    if (key == QLatin1String("scarlet")) {
-      be->set(QStringLiteral("appearance"), QStringLiteral("accent"), QString());
-      Theme::instance().clearAccentOverride();
-    } else {
-      be->set(QStringLiteral("appearance"), QStringLiteral("accent"), hex);
-    }
-  });
   styleGroup->addRow(colorRow);
 
-  QObject::connect(&Theme::instance(), &Theme::changed, ctx.pageScope, [be, syncThemeCards]() {
+  QObject::connect(&Theme::instance(), &Theme::changed, ctx.pageScope, [&s, syncThemeCards]() {
     const bool dark = Theme::instance().isDark();
-    const QString m = be->getString(QStringLiteral("appearance"), QStringLiteral("appearanceMode"),
-                                    dark ? QStringLiteral("dark") : QStringLiteral("light"));
+    const QString raw = s.appearance().appearanceMode.get();
+    const QString m = raw.isEmpty() ? (dark ? QStringLiteral("dark") : QStringLiteral("light")) : raw;
     syncThemeCards(m, dark);
   });
 
@@ -519,38 +525,8 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
     auto filtered = std::make_shared<QStringList>(monoDefault && !monoFonts->isEmpty() ? *monoFonts : *allFonts);
     auto monoOnly = std::make_shared<bool>(monoDefault && !monoFonts->isEmpty());
 
-    auto* pop = new FlexItem(FlexDirection::Column);
-    pop->setBackground(ColorRole::PopoverBg, Tokens::Radius::Card);
-    pop->setPadding(Tokens::Space::Md, Tokens::Space::Md);
-    pop->setSpacing(Tokens::Space::Sm);
-    pop->setFixedWidth(300.0);
-    pop->setFixedHeight(380.0);
-
-    auto* topRow = new FlexItem(FlexDirection::Row);
-    topRow->setAlign(FlexAlign::Center);
-    topRow->setSpacing(Tokens::Space::Sm);
-    auto* ttl = new Label();
-    ttl->setText(title);
-    ttl->setFontSize(Tokens::Type::BodySm);
-    ttl->setFontWeight(QFont::DemiBold);
-    ttl->setColorRole(ColorRole::Text);
-    topRow->addChild(ttl, 1.0);
-
     Chip* scopeChip = nullptr;
-    if (monoDefault && !monoFonts->isEmpty()) {
-      scopeChip = new Chip();
-      scopeChip->setText(QStringLiteral("Mono only"));
-      scopeChip->setCheckable(true);
-      scopeChip->setChecked(true);
-      topRow->addChild(scopeChip, 0.0);
-    }
-    pop->addChild(topRow, 0.0);
-
-    auto* search = new SearchField();
-    search->setPlaceholder(QStringLiteral("Search %1 fonts…").arg(filtered->size()));
-    search->setShowNavigation(false);
-    pop->addChild(search, 0.0);
-
+    SearchField* search = nullptr;
     auto* list = new VirtualList();
     list->setRowHeight(Tokens::ControlSize::Md);
     list->setSpacing(Tokens::Space::Xxs);
@@ -559,25 +535,25 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
       r->items = filtered;
       r->activeName = currentVal;
       r->onPick = onChosen;
-      r->root = new FlexItem(FlexDirection::Row, parent);
-      r->root->setPadding(Tokens::Space::None, Tokens::Space::Md);
-      r->root->setSpacing(Tokens::Space::Sm);
-      r->root->setAlign(FlexAlign::Center);
-      r->root->setRadius(Tokens::Radius::Md);
-      r->root->setHoverRole(ColorRole::Surface);
-
-      r->checkIc = new Icon();
-      r->checkIc->setIcon(IconId::Check);
-      r->checkIc->setSize(13.0);
-      r->checkIc->setColorRole(ColorRole::Accent);
-      r->checkIc->setVisibleInLayout(false);
-      r->root->addChild(r->checkIc, 0.0);
-
-      r->nameLbl = new Label();
-      r->nameLbl->setFontSize(Tokens::Type::BodySm);
-      r->nameLbl->setColorRole(ColorRole::Text);
-      r->nameLbl->setElide(TextElide::Right);
-      r->root->addChild(r->nameLbl, 1.0);
+      r->root = lerp::kit::ui::HStack(parent)
+                    .padding(Tokens::Space::None, Tokens::Space::Md)
+                    .spacing(Tokens::Space::Sm)
+                    .align(FlexAlign::Center)
+                    .radius(Tokens::Radius::Md)
+                    .hover(ColorRole::Surface)
+                    .children(
+                        lerp::kit::ui::Icon(IconId::Check)
+                            .iconSize(13.0)
+                            .color(ColorRole::Accent)
+                            .visible(false)
+                            .ref(r->checkIc),
+                        lerp::kit::ui::Text()
+                            .fontSize(Tokens::Type::BodySm)
+                            .color(ColorRole::Text)
+                            .elide(TextElide::Right)
+                            .ref(r->nameLbl)
+                            .grow(1.0))
+                    .get();
 
       FontPickerRow* raw = r.get();
       r->root->setOnClick([win, raw]() {
@@ -589,7 +565,32 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
       });
       return r;
     });
-    pop->addChild(list, 1.0);
+
+    auto* pop = lerp::kit::ui::VStack()
+                    .bg(ColorRole::PopoverBg, Tokens::Radius::Card)
+                    .padding(Tokens::Space::Md, Tokens::Space::Md)
+                    .spacing(Tokens::Space::Sm)
+                    .fixedSize(300.0, 380.0)
+                    .children(
+                        lerp::kit::ui::HStack()
+                            .align(FlexAlign::Center)
+                            .spacing(Tokens::Space::Sm)
+                            .children(
+                                lerp::kit::ui::Text(title)
+                                    .font(Tokens::Type::BodySm, QFont::DemiBold)
+                                    .color(ColorRole::Text)
+                                    .grow(1.0),
+                                lerp::kit::ui::When(monoDefault && !monoFonts->isEmpty(), [&]() {
+                                  return lerp::kit::ui::Chip(QStringLiteral("Mono only"))
+                                      .checkable(true)
+                                      .checked(true)
+                                      .ref(scopeChip);
+                                })),
+                        lerp::kit::ui::SearchField(QStringLiteral("Search %1 fonts…").arg(filtered->size()))
+                            .showNavigation(false)
+                            .ref(search),
+                        lerp::kit::ui::Child(list, 1.0))
+                    .get();
 
     auto applyQuery = [list, filtered, allFonts, monoFonts, monoOnly](const QString& q) {
       const QString needle = q.trimmed();
@@ -633,26 +634,24 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
   auto addFontPickerRow = [fontsGroup, openFontPicker](const QString& label, const QString& desc,
                                                        const std::shared_ptr<QString>& curPtr, bool monoDefault,
                                                        std::function<void(const QString&)> onChosen) {
-    auto* pill = new FlexItem(FlexDirection::Row);
-    pill->setBackground(ColorRole::Transparent, Tokens::Radius::Md);
-    pill->setHoverRole(ColorRole::HoverOverlay);
-    pill->setPadding(Tokens::Space::None, Tokens::Space::Md);
-    pill->setSpacing(Tokens::Space::Sm);
-    pill->setAlign(FlexAlign::Center);
-    pill->setFixedHeight(Tokens::ControlSize::Md);
-
-    auto* valLbl = new Label();
-    valLbl->setText(*curPtr);
-    valLbl->setFontSize(Tokens::Type::BodySm);
-    valLbl->setColorRole(ColorRole::Text);
-    valLbl->setElide(TextElide::Right);
-    pill->addChild(valLbl, 0.0);
-
-    auto* chev = new Icon();
-    chev->setIcon(IconId::ChevD);
-    chev->setSize(Tokens::Type::BodySm);
-    chev->setColorRole(ColorRole::TextSecondary);
-    pill->addChild(chev, 0.0);
+    Label* valLbl = nullptr;
+    auto* pill = lerp::kit::ui::HStack()
+                     .bg(ColorRole::Transparent, Tokens::Radius::Md)
+                     .hover(ColorRole::HoverOverlay)
+                     .padding(Tokens::Space::None, Tokens::Space::Md)
+                     .spacing(Tokens::Space::Sm)
+                     .align(FlexAlign::Center)
+                     .fixedHeight(Tokens::ControlSize::Md)
+                     .children(
+                         lerp::kit::ui::Text(*curPtr)
+                             .fontSize(Tokens::Type::BodySm)
+                             .color(ColorRole::Text)
+                             .elide(TextElide::Right)
+                             .ref(valLbl),
+                         lerp::kit::ui::Icon(IconId::ChevD)
+                             .iconSize(Tokens::Type::BodySm)
+                             .color(ColorRole::TextSecondary))
+                     .get();
 
     pill->setOnClick([pill, valLbl, label, curPtr, monoDefault, openFontPicker, onChosen]() {
       openFontPicker(pill, label, *curPtr, monoDefault,
@@ -756,86 +755,56 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
                 }
               });
 
-  // Group 5: Surfaces & Accessibility
+  // Group 5: Surfaces & Accessibility (on-demand two-way bindings via SettingsCore::bind)
+  auto& glass = s.glass();
+  auto& app = s.appearance();
   auto* surfaceGroup = makeGroup(root, QStringLiteral("Surfaces & Motion"));
-  const bool glassOn = be->getBool(QStringLiteral("glass"), QStringLiteral("enabled"), true);
-  const int initialOpacityPct = static_cast<int>(std::lround(
-      be->getDouble(QStringLiteral("glass"), QStringLiteral("opacity"), 0.42) * 100.0));
+  auto glassEnabled = SettingsCore::bind(glass.enabled, ctx.pageScope);
 
-  auto opacityPtr = std::make_shared<SliderRow*>(nullptr);
-  auto* glassSw = addSwitchRow(surfaceGroup, QStringLiteral("Translucent surfaces"),
-                               QStringLiteral("Enable frosted translucency on the top bar and dock"),
-                               glassOn,
-                               [be, opacityPtr](bool on) {
-                                 be->set(QStringLiteral("glass"), QStringLiteral("enabled"), on);
-                                 if (*opacityPtr) {
-                                   (*opacityPtr)->setEnabled(on);
-                                   (*opacityPtr)->slider()->setEnabled(on);
-                                 }
-                               });
-  auto* opacityDebounce = new QTimer(ctx.pageScope);
-  opacityDebounce->setSingleShot(true);
-  opacityDebounce->setInterval(120);
-  auto pendingOpacity = std::make_shared<double>(initialOpacityPct / 100.0);
-  auto opacityDirty = std::make_shared<bool>(false);
-  QObject::connect(opacityDebounce, &QTimer::timeout, ctx.pageScope, [be, pendingOpacity, opacityDirty]() {
-    if (!*opacityDirty) return;
-    *opacityDirty = false;
-    be->set(QStringLiteral("glass"), QStringLiteral("opacity"), *pendingOpacity);
-  });
-  QObject::connect(ctx.pageScope, &QObject::destroyed, be, [be, pendingOpacity, opacityDirty]() {
-    if (*opacityDirty) {
-      *opacityDirty = false;
-      be->set(QStringLiteral("glass"), QStringLiteral("opacity"), *pendingOpacity);
-    }
-  });
-  *opacityPtr = addNativeSliderRow(
-      surfaceGroup, QStringLiteral("Surface opacity"), {},
-      15, 90, 5, std::clamp(initialOpacityPct, 15, 90), QStringLiteral("%"), 0,
-      [opacityDebounce, pendingOpacity, opacityDirty](double v) {
-        *pendingOpacity = std::round(v) / 100.0;
-        *opacityDirty = true;
-        opacityDebounce->start();
-      },
-      IconId::None, glassOn);
+  surfaceGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Translucent surfaces"))
+          .subtitle(QStringLiteral("Enable frosted translucency on the top bar and dock"))
+          .bindChecked(glassEnabled)
+          .get());
 
-  auto* hcSw = addSwitchRow(surfaceGroup, QStringLiteral("High contrast"),
-                            QStringLiteral("Maximum contrast neutrals with crisp high-visibility borders"),
-                            be->getBool(QStringLiteral("appearance"), QStringLiteral("highContrast"), false),
-                            [be](bool on) { be->set(QStringLiteral("appearance"), QStringLiteral("highContrast"), on); },
-                            IconId::Contrast);
-  auto* rmSw = addSwitchRow(surfaceGroup, QStringLiteral("Reduce motion"),
-                            QStringLiteral("Minimize window and control transition animations"),
-                            be->getBool(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), false),
-                            [be](bool on) {
-                              be->set(QStringLiteral("appearance"), QStringLiteral("reduceMotion"), on);
-                              Theme::instance().setReduceMotion(on);
-                            });
+  auto opacityPct = SettingsCore::bindDebounced(glass.opacity, ctx.pageScope).map(
+      [](double v) { return std::clamp(std::round(v * 100.0), 15.0, 90.0); },
+      [](double v) { return std::round(std::clamp(v, 15.0, 90.0)) / 100.0; });
+  auto* opacityRow = lerp::kit::ui::SliderRow(QStringLiteral("Surface opacity"))
+                         .range(15, 90)
+                         .step(5)
+                         .decimals(0)
+                         .unitSuffix(QStringLiteral("%"))
+                         .sliderWidth(182.0)
+                         .enabled(glassEnabled)
+                         .bindValue(opacityPct)
+                         .get();
+  opacityRow->slider()->setEnabled(glass.enabled.get());
+  glass.enabled.observe(opacityRow, [opacityRow](bool on) {
+    opacityRow->slider()->setEnabled(on);
+  }, false);
+  surfaceGroup->addRow(opacityRow);
 
-  QObject::connect(be, &SettingsBackend::keyChanged, ctx.pageScope,
-                   [glassSw, opacityPtr, hcSw, rmSw](const QString& sec, const QString& key, const QVariant& val) {
-                     if (sec == QLatin1String("glass") && key == QLatin1String("enabled")) {
-                       const bool on = val.toBool();
-                       glassSw->setChecked(on);
-                       if (*opacityPtr) {
-                         (*opacityPtr)->setEnabled(on);
-                         (*opacityPtr)->slider()->setEnabled(on);
-                       }
-                     } else if (sec == QLatin1String("glass") && key == QLatin1String("opacity") && *opacityPtr) {
-                       (*opacityPtr)->setValue(std::clamp(static_cast<int>(std::lround(val.toDouble() * 100.0)), 15, 90));
-                     } else if ((sec == QLatin1String("appearance") || sec == QLatin1String("bar")) && key == QLatin1String("highContrast")) {
-                       hcSw->setChecked(val.toBool());
-                     } else if ((sec == QLatin1String("appearance") || sec == QLatin1String("bar")) && key == QLatin1String("reduceMotion")) {
-                       rmSw->setChecked(val.toBool());
-                     }
-                   });
+  surfaceGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("High contrast"))
+          .subtitle(QStringLiteral("Maximum contrast neutrals with crisp high-visibility borders"))
+          .icon(IconId::Contrast, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(app.highContrast, ctx.pageScope))
+          .get());
+
+  surfaceGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Reduce motion"))
+          .subtitle(QStringLiteral("Minimize window and control transition animations"))
+          .bindChecked(SettingsCore::bind(app.reduceMotion, ctx.pageScope))
+          .get());
 }
 
 // Wallpaper Page
 void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
+  auto& bar = be->settings().bar();
 
-  auto activeWpPtr = std::make_shared<QString>(be->getString(QStringLiteral("bar"), QStringLiteral("wallpaperPath")));
+  auto activeWpPtr = std::make_shared<QString>(bar.wallpaperPath.get());
   auto captionFor = [](const QString& path) {
     return path.isEmpty() ? QStringLiteral("No wallpaper selected") : QFileInfo(path).completeBaseName();
   };
@@ -861,7 +830,9 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
   const std::vector<QString> toneKeys = {
       QStringLiteral("auto"), QStringLiteral("light"), QStringLiteral("dark"), QStringLiteral("dynamic"),
   };
-  const QString curTone = be->getString(QStringLiteral("bar"), QStringLiteral("wallpaperAppearance"), QStringLiteral("auto"));
+  const QString curTone = bar.wallpaperAppearance.get().isEmpty()
+                              ? QStringLiteral("auto")
+                              : bar.wallpaperAppearance.get();
   int toneIdx = 0;
   for (int i = 0; i < static_cast<int>(toneKeys.size()); ++i) {
     if (toneKeys[static_cast<std::size_t>(i)] == curTone) toneIdx = i;
@@ -881,17 +852,7 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
                                       [be]() { be->scanWallpapersAsync(); }, Tokens::ControlSize::Sm);
   auto* galGroup = makeGroup(root, QStringLiteral("Pictures"), refreshBtn);
 
-  auto* galSlot = new FlexItem(FlexDirection::Column);
-  galGroup->addRow(galSlot);
-
-  auto* galEmpty = new StatusPage();
-  galEmpty->setCompact(true);
-  galEmpty->setIcon(IconId::Wallpaper, ColorRole::TextMuted);
-  galEmpty->setTitle(QStringLiteral("No Wallpapers Found"));
-  galEmpty->setDescription(QStringLiteral("Add images to ~/Pictures/Wallpapers and click Refresh."));
-  galEmpty->setVisibleInLayout(false);
-  galSlot->addChild(galEmpty, 0.0);
-
+  StatusPage* galEmpty = nullptr;
   constexpr qreal kTileW = 196.0;
   constexpr qreal kTileH = 126.0;
   auto* galGrid = new VirtualGrid();
@@ -902,7 +863,18 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
   galGrid->setImplicitHeight(280.0);
   galGrid->setHeight(280.0);
   galGrid->setVisible(false);
-  galSlot->addChild(galGrid, 0.0);
+
+  auto* galSlot = lerp::kit::ui::VStack()
+                      .children(
+                          lerp::kit::ui::StatusPage(QStringLiteral("No Wallpapers Found"),
+                                                    QStringLiteral("Add images to ~/Pictures/Wallpapers and click Refresh."))
+                              .compact(true)
+                              .icon(IconId::Wallpaper, ColorRole::TextMuted)
+                              .also([](StatusPage* s) { s->setVisibleInLayout(false); })
+                              .ref(galEmpty),
+                          lerp::kit::ui::Child(galGrid, 0.0))
+                      .get();
+  galGroup->addRow(galSlot);
 
   struct WallpaperTileCell final : VirtualRow {
     FlexItem* ring = nullptr;
@@ -950,13 +922,13 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
       updateAllTileVisuals();
     };
 
-    cell->ring = new FlexItem(FlexDirection::Row, parent);
-    cell->ring->setPadding(Tokens::Space::Xs, Tokens::Space::Xs);
-    cell->ring->setBackground(ColorRole::Transparent, Tokens::Radius::Card);
-    cell->ring->setBorder(ColorRole::Transparent, Tokens::Border::Ring);
-
     cell->view = new WallpaperTileItem();
-    cell->ring->addChild(cell->view, 1.0);
+    cell->ring = lerp::kit::ui::HStack(parent)
+                     .padding(Tokens::Space::Xs, Tokens::Space::Xs)
+                     .bg(ColorRole::Transparent, Tokens::Radius::Card)
+                     .border(ColorRole::Transparent, Tokens::Border::Ring)
+                     .children(lerp::kit::ui::Child(cell->view, 1.0))
+                     .get();
 
     WallpaperTileCell* raw = cell.get();
     cell->ring->setOnClick([raw]() {
@@ -990,14 +962,13 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
     if (win) win->relayoutIfDirty(false);
   };
 
-  QObject::connect(be, &SettingsBackend::storeChanged, ctx.pageScope,
-                   [be, activeWpPtr, updateAllTileVisuals]() {
-                     const QString live = be->getString(QStringLiteral("bar"), QStringLiteral("wallpaperPath"));
-                     if (!live.isEmpty() && live != *activeWpPtr) {
-                       *activeWpPtr = live;
-                       updateAllTileVisuals();
-                     }
-                   });
+  bar.wallpaperPath.observe(ctx.pageScope,
+                            [activeWpPtr, updateAllTileVisuals](const QString& live) {
+                              if (!live.isEmpty() && live != *activeWpPtr) {
+                                *activeWpPtr = live;
+                                updateAllTileVisuals();
+                              }
+                            });
   QObject::connect(be, &SettingsBackend::activeDesktopWallpaperReady, ctx.pageScope,
                    [activeWpPtr, userPickedPtr, updateAllTileVisuals](const QString& livePath) {
                      if (*userPickedPtr || livePath.isEmpty() || livePath == *activeWpPtr) return;
@@ -1022,71 +993,104 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
 
 // Desktop & Dock Page
 void buildDockPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& s = ctx.backend->settings();
+  auto& dock = s.dock();
   auto* g1 = makeGroup(root, QStringLiteral("Dock Appearance"));
-  addSwitchRow(g1, QStringLiteral("Show Dock"),
-               QStringLiteral("Display the application dock along the bottom edge"),
-               be->getBool(QStringLiteral("dock"), QStringLiteral("dockEnabled"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("dockEnabled"), on); },
-               IconId::Dock);
-  addNativeSliderRow(
-      g1, QStringLiteral("Icon size"), {}, 32, 84, 2,
-      be->getInt(QStringLiteral("dock"), QStringLiteral("iconSize"), 52), QStringLiteral(" px"), 0,
-      [be](double v) { be->set(QStringLiteral("dock"), QStringLiteral("iconSize"), static_cast<int>(std::lround(v))); });
-  addSwitchRow(g1, QStringLiteral("Magnification"),
-               QStringLiteral("Enlarge hovered dock icons smoothly"),
-               be->getBool(QStringLiteral("dock"), QStringLiteral("magnificationEnabled"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("magnificationEnabled"), on); });
-  addNativeSliderRow(
-      g1, QStringLiteral("Magnification scale"), {}, 1.1, 2.4, 0.1,
-      be->getDouble(QStringLiteral("dock"), QStringLiteral("magnification"), 1.7), QStringLiteral("×"), 1,
-      [be](double v) { be->set(QStringLiteral("dock"), QStringLiteral("magnification"), v); });
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Dock"))
+          .subtitle(QStringLiteral("Display the application dock along the bottom edge"))
+          .icon(IconId::Dock, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(dock.dockEnabled, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Icon size"))
+          .range(32, 84)
+          .step(2)
+          .decimals(0)
+          .unitSuffix(QStringLiteral(" px"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDoubleDebounced(dock.iconSize, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Magnification"))
+          .subtitle(QStringLiteral("Enlarge hovered dock icons smoothly"))
+          .bindChecked(SettingsCore::bind(dock.magnificationEnabled, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Magnification scale"))
+          .range(1.1, 2.4)
+          .step(0.1)
+          .decimals(1)
+          .unitSuffix(QStringLiteral("×"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDebounced(dock.magnification, ctx.pageScope))
+          .get());
 
   const std::vector<QString> hideLabels = {QStringLiteral("Always Show"), QStringLiteral("Smart Dodge"), QStringLiteral("Auto-hide")};
   const std::vector<QString> hideKeys = {QStringLiteral("never"), QStringLiteral("smart"), QStringLiteral("always")};
-  const QString curHide = be->getString(QStringLiteral("dock"), QStringLiteral("hideMode"), QStringLiteral("smart"));
+  const QString curHide = dock.hideMode.get().isEmpty() ? QStringLiteral("smart") : dock.hideMode.get();
   int hideIdx = 1;
   for (int i = 0; i < 3; ++i) {
     if (hideKeys[static_cast<std::size_t>(i)] == curHide) hideIdx = i;
   }
-  addComboRow(g1, QStringLiteral("Visibility"), QStringLiteral("When the dock hides behind windows"),
-              hideLabels, hideIdx, [be, hideKeys](int i) {
-                if (i >= 0 && i < static_cast<int>(hideKeys.size())) {
-                  be->set(QStringLiteral("dock"), QStringLiteral("hideMode"), hideKeys[static_cast<std::size_t>(i)]);
-                }
-              });
-  addNativeSliderRow(
-      g1, QStringLiteral("Corner radius"), {}, 6, 32, 2,
-      be->getInt(QStringLiteral("dock"), QStringLiteral("cornerRadius"), 26), QStringLiteral(" px"), 0,
-      [be](double v) { be->set(QStringLiteral("dock"), QStringLiteral("cornerRadius"), static_cast<int>(std::lround(v))); });
+  auto* hideCombo = addComboRow(g1, QStringLiteral("Visibility"), QStringLiteral("When the dock hides behind windows"),
+                                hideLabels, hideIdx, [&dock, hideKeys](int i) {
+                                  if (i >= 0 && i < static_cast<int>(hideKeys.size())) {
+                                    dock.hideMode.set(hideKeys[static_cast<std::size_t>(i)]);
+                                  }
+                                });
+  dock.hideMode.observe(ctx.pageScope, [hideCombo, hideKeys](const QString& cur) {
+    for (int i = 0; i < static_cast<int>(hideKeys.size()); ++i) {
+      if (hideKeys[static_cast<std::size_t>(i)] == cur) {
+        hideCombo->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Corner radius"))
+          .range(6, 32)
+          .step(2)
+          .decimals(0)
+          .unitSuffix(QStringLiteral(" px"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDoubleDebounced(dock.cornerRadius, ctx.pageScope))
+          .get());
 
   auto* g2 = makeGroup(root, QStringLiteral("Indicators & Behavior"));
-  addSwitchRow(g2, QStringLiteral("Running indicators"),
-               QStringLiteral("Show a subtle dot beneath open applications"),
-               be->getBool(QStringLiteral("dock"), QStringLiteral("showIndicators"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("showIndicators"), on); });
-  addSwitchRow(g2, QStringLiteral("Window previews"),
-               QStringLiteral("Show live window previews when hovering running apps"),
-               be->getBool(QStringLiteral("dock"), QStringLiteral("showThumbs"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("showThumbs"), on); });
-  addSwitchRow(g2, QStringLiteral("Hover labels"), {},
-               be->getBool(QStringLiteral("dock"), QStringLiteral("showLabels"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("showLabels"), on); });
-  addSwitchRow(g2, QStringLiteral("Animate opening applications"), {},
-               be->getBool(QStringLiteral("dock"), QStringLiteral("bounceOnLaunch"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("bounceOnLaunch"), on); });
-  addSwitchRow(g2, QStringLiteral("Show Trash in Dock"), {},
-               be->getBool(QStringLiteral("dock"), QStringLiteral("showTrash"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("showTrash"), on); });
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Running indicators"))
+          .subtitle(QStringLiteral("Show a subtle dot beneath open applications"))
+          .bindChecked(SettingsCore::bind(dock.showIndicators, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Window previews"))
+          .subtitle(QStringLiteral("Show live window previews when hovering running apps"))
+          .bindChecked(SettingsCore::bind(dock.showThumbs, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Hover labels"))
+          .bindChecked(SettingsCore::bind(dock.showLabels, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Animate opening applications"))
+          .bindChecked(SettingsCore::bind(dock.bounceOnLaunch, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Trash in Dock"))
+          .bindChecked(SettingsCore::bind(dock.showTrash, ctx.pageScope))
+          .get());
 
   auto* g3 = makeGroup(root, QStringLiteral("Desktop & Windows"));
-  addSwitchRow(g3, QStringLiteral("Show desktop icons"), {},
-               be->getBool(QStringLiteral("dock"), QStringLiteral("desktopIcons"), true),
-               [be](bool on) { be->set(QStringLiteral("dock"), QStringLiteral("desktopIcons"), on); });
-  addSwitchRow(g3, QStringLiteral("Center new windows"),
-               QStringLiteral("Open floating windows centered on the active display"),
-               be->getBool(QStringLiteral("system"), QStringLiteral("centerNewWindows"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("centerNewWindows"), on); });
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show desktop icons"))
+          .bindChecked(SettingsCore::bind(dock.desktopIcons, ctx.pageScope))
+          .get());
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Center new windows"))
+          .subtitle(QStringLiteral("Open floating windows centered on the active display"))
+          .bindChecked(SettingsCore::bind(s.system().centerNewWindows, ctx.pageScope))
+          .get());
   addNavRow(g3, QStringLiteral("Pinned Dock Apps"),
             QStringLiteral("Manage applications and folders kept in the Dock"), {},
             IconId::Dock, [nav = ctx.navigate]() { nav(QStringLiteral("dock-apps"), {}); });
@@ -1094,7 +1098,8 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
 
 void buildDockAppsPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
-  const QStringList folders = be->getStringList(QStringLiteral("dock"), QStringLiteral("pinnedFolders"));
+  auto& pinned = be->settings().dock().pinnedFolders;
+  const QStringList folders = pinned.get();
   if (folders.isEmpty()) {
     makeStatusCard(root, IconId::Folder, QStringLiteral("No pinned folders"),
                    QStringLiteral("Drag folders onto the Dock to pin them for quick access."));
@@ -1102,10 +1107,10 @@ void buildDockAppsPage(FlexItem* root, PageContext& ctx) {
     auto* g1 = makeGroup(root, QStringLiteral("Pinned Folders"));
     for (const QString& f : folders) {
       addActionRow(g1, QFileInfo(f).fileName(), f,
-                   makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility, [be, f, rebuild = ctx.rebuildPage]() {
-                     QStringList cur = be->getStringList(QStringLiteral("dock"), QStringLiteral("pinnedFolders"));
+                   makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility, [&pinned, f, rebuild = ctx.rebuildPage]() {
+                     QStringList cur = pinned.get();
                      cur.removeAll(f);
-                     be->set(QStringLiteral("dock"), QStringLiteral("pinnedFolders"), cur);
+                     pinned.set(cur);
                      if (rebuild) rebuild();
                    }, Tokens::ControlSize::Sm),
                    IconId::Folder);
@@ -1136,46 +1141,61 @@ void buildDockAppsPage(FlexItem* root, PageContext& ctx) {
 
 // Menu Bar & Control Centre Pages
 void buildMenuBarPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& s = ctx.backend->settings();
+  auto& bar = s.bar();
+  auto& sys = s.system();
   auto* g1 = makeGroup(root, QStringLiteral("Top Menu Bar"));
-  addSwitchRow(g1, QStringLiteral("Show Menu Bar"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("barEnabled"), true),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("barEnabled"), on); },
-               IconId::Menubar);
-  addNativeSliderRow(
-      g1, QStringLiteral("Bar height"), {}, 24, 40, 2,
-      be->getInt(QStringLiteral("bar"), QStringLiteral("barHeight"), 28), QStringLiteral(" px"), 0,
-      [be](double v) { be->set(QStringLiteral("bar"), QStringLiteral("barHeight"), static_cast<int>(std::lround(v))); });
-  addSwitchRow(g1, QStringLiteral("24-hour clock"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("use24h"), true),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("use24h"), on); });
-  addSwitchRow(g1, QStringLiteral("Show date"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("showDate"), true),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("showDate"), on); });
-  addSwitchRow(g1, QStringLiteral("Show seconds"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("showSeconds"), false),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("showSeconds"), on); });
-  addSwitchRow(g1, QStringLiteral("Show system tray"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("showTray"), true),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("showTray"), on); });
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Menu Bar"))
+          .icon(IconId::Menubar, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(bar.barEnabled, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Bar height"))
+          .range(24, 40)
+          .step(2)
+          .decimals(0)
+          .unitSuffix(QStringLiteral(" px"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDoubleDebounced(bar.barHeight, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("24-hour clock"))
+          .bindChecked(SettingsCore::bind(bar.use24h, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show date"))
+          .bindChecked(SettingsCore::bind(bar.showDate, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show seconds"))
+          .bindChecked(SettingsCore::bind(bar.showSeconds, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show system tray"))
+          .bindChecked(SettingsCore::bind(bar.showTray, ctx.pageScope))
+          .get());
   addNavRow(g1, QStringLiteral("Control Centre"),
             QStringLiteral("Customize quick-toggle tiles and sliders"), {},
             IconId::Sliders, [nav = ctx.navigate]() { nav(QStringLiteral("control-center"), {}); });
 
   auto* g2 = makeGroup(root, QStringLiteral("Screenshots & Recording"));
-  addSwitchRow(g2, QStringLiteral("Save screenshots to disk"), {},
-               be->getBool(QStringLiteral("system"), QStringLiteral("screenshotSave"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("screenshotSave"), on); });
-  addSwitchRow(g2, QStringLiteral("Copy screenshots to clipboard"), {},
-               be->getBool(QStringLiteral("system"), QStringLiteral("screenshotClipboard"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("screenshotClipboard"), on); });
-  addSwitchRow(g2, QStringLiteral("Include system audio in recordings"), {},
-               be->getBool(QStringLiteral("system"), QStringLiteral("recordAudio"), false),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("recordAudio"), on); });
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Save screenshots to disk"))
+          .bindChecked(SettingsCore::bind(sys.screenshotSave, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Copy screenshots to clipboard"))
+          .bindChecked(SettingsCore::bind(sys.screenshotClipboard, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Include system audio in recordings"))
+          .bindChecked(SettingsCore::bind(sys.recordAudio, ctx.pageScope))
+          .get());
 }
 
 void buildControlCenterPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& ccControls = ctx.backend->settings().bar().ccControls;
   auto* group = makeGroup(root, QStringLiteral("Control Centre Modules"));
 
   struct Mod { const char* id; const char* label; IconId icon; };
@@ -1193,15 +1213,15 @@ void buildControlCenterPage(FlexItem* root, PageContext& ctx) {
       {"record", "Screen Recording", IconId::Video},
   };
 
-  QStringList enabled = be->getStringList(QStringLiteral("bar"), QStringLiteral("ccControls"));
+  const QStringList enabled = ccControls.get();
   for (const auto& mod : kMods) {
     const QString id = QString::fromLatin1(mod.id);
     addSwitchRow(group, QString::fromLatin1(mod.label), {}, enabled.contains(id),
-                 [be, id](bool on) {
-                   QStringList cur = be->getStringList(QStringLiteral("bar"), QStringLiteral("ccControls"));
+                 [&ccControls, id](bool on) {
+                   QStringList cur = ccControls.get();
                    if (on && !cur.contains(id)) cur.append(id);
                    else if (!on) cur.removeAll(id);
-                   be->set(QStringLiteral("bar"), QStringLiteral("ccControls"), cur);
+                   ccControls.set(cur);
                  },
                  mod.icon);
   }
@@ -1209,49 +1229,61 @@ void buildControlCenterPage(FlexItem* root, PageContext& ctx) {
 
 // Spotlight Page
 void buildSpotlightPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& s = ctx.backend->settings();
+  auto& sp = s.spotlight();
   auto* g1 = makeGroup(root, QStringLiteral("Spotlight Search"));
-  addSwitchRow(g1, QStringLiteral("Enable Spotlight"),
-               QStringLiteral("Global command launcher and instant search overlay"),
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightEnabled"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightEnabled"), on); },
-               IconId::Search);
-  addSwitchRow(g1, QStringLiteral("Show in Menu Bar"), {},
-               be->getBool(QStringLiteral("bar"), QStringLiteral("showSearch"), true),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("showSearch"), on); });
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Enable Spotlight"))
+          .subtitle(QStringLiteral("Global command launcher and instant search overlay"))
+          .icon(IconId::Search, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(sp.spotlightEnabled, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show in Menu Bar"))
+          .bindChecked(SettingsCore::bind(s.bar().showSearch, ctx.pageScope))
+          .get());
 
   auto* g2 = makeGroup(root, QStringLiteral("Search Sources"));
-  addSwitchRow(g2, QStringLiteral("Applications"), QStringLiteral("Installed desktop apps and pinned commands"),
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightApps"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightApps"), on); });
-  addSwitchRow(g2, QStringLiteral("Files & Folders"), {},
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightFiles"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightFiles"), on); });
-  addSwitchRow(g2, QStringLiteral("Open Windows"), {},
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightWindows"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightWindows"), on); });
-  addSwitchRow(g2, QStringLiteral("Calculator & Conversions"), {},
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightCalc"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightCalc"), on); });
-  addSwitchRow(g2, QStringLiteral("System Actions"),
-               QStringLiteral("Lock, sleep, theme toggles, and shell commands"),
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightActions"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightActions"), on); });
-  addSwitchRow(g2, QStringLiteral("Web Search"), {},
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("spotlightWeb"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("spotlightWeb"), on); });
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Applications"))
+          .subtitle(QStringLiteral("Installed desktop apps and pinned commands"))
+          .bindChecked(SettingsCore::bind(sp.spotlightApps, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Files & Folders"))
+          .bindChecked(SettingsCore::bind(sp.spotlightFiles, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Open Windows"))
+          .bindChecked(SettingsCore::bind(sp.spotlightWindows, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Calculator & Conversions"))
+          .bindChecked(SettingsCore::bind(sp.spotlightCalc, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("System Actions"))
+          .subtitle(QStringLiteral("Lock, sleep, theme toggles, and shell commands"))
+          .bindChecked(SettingsCore::bind(sp.spotlightActions, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Web Search"))
+          .bindChecked(SettingsCore::bind(sp.spotlightWeb, ctx.pageScope))
+          .get());
 
   auto* g3 = makeGroup(root, QStringLiteral("Clipboard & Emoji"));
-  addSwitchRow(g3, QStringLiteral("Clipboard history"),
-               QStringLiteral("Store recent copied text and snippets for quick recall"),
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("clipHistory"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("clipHistory"), on); });
-  addSwitchRow(g3, QStringLiteral("Auto-paste on selection"), {},
-               be->getBool(QStringLiteral("spotlight"), QStringLiteral("clipAutoPaste"), true),
-               [be](bool on) { be->set(QStringLiteral("spotlight"), QStringLiteral("clipAutoPaste"), on); });
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Clipboard history"))
+          .subtitle(QStringLiteral("Store recent copied text and snippets for quick recall"))
+          .bindChecked(SettingsCore::bind(sp.clipHistory, ctx.pageScope))
+          .get());
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Auto-paste on selection"))
+          .bindChecked(SettingsCore::bind(sp.clipAutoPaste, ctx.pageScope))
+          .get());
   addActionRow(g3, QStringLiteral("Clear recent emoji history"), {},
-               makeActionButton(QStringLiteral("Clear"), ButtonVariant::Utility, [be, toast = ctx.showToast]() {
-                 be->set(QStringLiteral("spotlight"), QStringLiteral("emojiRecent"), QStringList{});
+               makeActionButton(QStringLiteral("Clear"), ButtonVariant::Utility, [&sp, toast = ctx.showToast]() {
+                 sp.emojiRecent.set({});
                  if (toast) toast(QStringLiteral("Recent emoji history cleared"));
                }, Tokens::ControlSize::Sm));
 }
