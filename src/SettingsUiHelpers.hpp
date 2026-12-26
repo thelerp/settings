@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lerp/kit/LerpKit.hpp"
+#include <lerp/kit/UI.hpp>
 
 #include <QFont>
 #include <QPointer>
@@ -42,19 +42,23 @@ using namespace lerp::kit;
 inline PreferencesGroup* makeGroup(FlexItem* parent, const QString& title = {},
                                    QQuickItem* headerSuffix = nullptr,
                                    const QString& description = {}) {
-  auto* group = new PreferencesGroup();
-  if (!title.isEmpty()) group->setTitle(title);
-  if (!description.isEmpty()) group->setDescription(description);
-  if (headerSuffix) group->setHeaderSuffix(headerSuffix);
+  auto* group = lerp::kit::ui::PreferencesGroup(title)
+                    .also([&](PreferencesGroup* g) {
+                      if (!description.isEmpty()) g->setDescription(description);
+                      if (headerSuffix) g->setHeaderSuffix(headerSuffix);
+                    })
+                    .get();
   parent->addChild(group, 0.0);
   return group;
 }
 
 // Native elevated Card (Radius::Card = 14dp) wrapping a custom body widget.
 inline Card* makeContentCard(FlexItem* parent, QQuickItem* body, const QString& title = {}) {
-  auto* card = new Card();
-  if (!title.isEmpty()) card->setTitle(title);
-  if (body) card->setBody(body);
+  auto* card = lerp::kit::ui::Card(title)
+                   .also([body](Card* c) {
+                     if (body) c->setBody(body);
+                   })
+                   .get();
   parent->addChild(card, 0.0);
   return card;
 }
@@ -62,29 +66,29 @@ inline Card* makeContentCard(FlexItem* parent, QQuickItem* body, const QString& 
 // Rounded icon box used on Hero cards (System About, etc.).
 inline FlexItem* makeHeroIconBox(IconId icon, qreal boxSize = Tokens::ControlSize::HeroBtn,
                                  qreal iconPx = 18.0) {
-  auto* box = new FlexItem(FlexDirection::Row);
-  box->setBackground(ColorRole::SurfaceHigh, Tokens::Radius::Lg);
-  box->setFixedWidth(boxSize);
-  box->setFixedHeight(boxSize);
-  box->setAlign(FlexAlign::Center);
-  box->setJustify(FlexJustify::Center);
-  auto* ic = new Icon();
-  ic->setIcon(icon);
-  ic->setSize(iconPx);
-  ic->setColorRole(ColorRole::Text);
-  box->addChild(ic, 0.0);
-  return box;
+  return lerp::kit::ui::HStack()
+      .bg(ColorRole::SurfaceHigh, Tokens::Radius::Lg)
+      .fixedSize(boxSize, boxSize)
+      .align(FlexAlign::Center)
+      .justify(FlexJustify::Center)
+      .children(
+          lerp::kit::ui::Icon(icon)
+              .iconSize(iconPx)
+              .color(ColorRole::Text))
+      .get();
 }
 
 // ActionRow helper attached to a PreferencesGroup.
 inline ActionRow* addActionRow(PreferencesGroup* group, const QString& title,
                                const QString& subtitle = {}, QQuickItem* suffix = nullptr,
                                IconId icon = IconId::None) {
-  auto* row = new ActionRow();
-  row->setTitle(title);
-  if (!subtitle.isEmpty()) row->setSubtitle(subtitle);
-  if (icon != IconId::None) row->setIcon(icon, ColorRole::TextMuted);
-  if (suffix) row->addSuffix(suffix);
+  auto* row = lerp::kit::ui::ActionRow(title)
+                  .also([&](ActionRow* r) {
+                    if (!subtitle.isEmpty()) r->setSubtitle(subtitle);
+                    if (icon != IconId::None) r->setIcon(icon, ColorRole::TextMuted);
+                    if (suffix) r->addSuffix(suffix);
+                  })
+                  .get();
   group->addRow(row);
   return row;
 }
@@ -94,12 +98,14 @@ inline SwitchRow* addSwitchRow(PreferencesGroup* group, const QString& title,
                                const QString& subtitle, bool initial,
                                std::function<void(bool)> onToggled,
                                IconId icon = IconId::None) {
-  auto* row = new SwitchRow();
-  row->setTitle(title);
-  if (!subtitle.isEmpty()) row->setSubtitle(subtitle);
-  if (icon != IconId::None) row->setIcon(icon, ColorRole::TextMuted);
-  row->setChecked(initial);
-  row->setOnToggled(std::move(onToggled));
+  auto* row = lerp::kit::ui::SwitchRow(title)
+                  .checked(initial)
+                  .onToggled(std::move(onToggled))
+                  .also([&](SwitchRow* r) {
+                    if (!subtitle.isEmpty()) r->setSubtitle(subtitle);
+                    if (icon != IconId::None) r->setIcon(icon, ColorRole::TextMuted);
+                  })
+                  .get();
   group->addRow(row);
   return row;
 }
@@ -109,14 +115,16 @@ inline ComboRow* addComboRow(PreferencesGroup* group, const QString& title,
                              const QString& subtitle, const std::vector<QString>& options,
                              int initialIdx, std::function<void(int)> onChanged,
                              IconId icon = IconId::None, qreal comboWidth = 176.0) {
-  auto* row = new ComboRow();
-  row->setTitle(title);
-  if (!subtitle.isEmpty()) row->setSubtitle(subtitle);
-  if (icon != IconId::None) row->setIcon(icon, ColorRole::TextMuted);
-  row->setComboWidth(comboWidth);
-  row->setOptions(options);
-  row->setSelectedIndex(initialIdx);
-  row->setOnChanged(std::move(onChanged));
+  auto* row = lerp::kit::ui::ComboRow(title)
+                  .comboWidth(comboWidth)
+                  .options(options)
+                  .selectedIndex(initialIdx)
+                  .onChanged(std::move(onChanged))
+                  .also([&](ComboRow* r) {
+                    if (!subtitle.isEmpty()) r->setSubtitle(subtitle);
+                    if (icon != IconId::None) r->setIcon(icon, ColorRole::TextMuted);
+                  })
+                  .get();
   group->addRow(row);
   return row;
 }
@@ -127,19 +135,21 @@ inline SliderRow* addNativeSliderRow(PreferencesGroup* group, const QString& tit
                                      double step, double initial, const QString& unitSuffix,
                                      int decimals, std::function<void(double)> onChanged,
                                      IconId icon = IconId::None, bool enabled = true) {
-  auto* row = new SliderRow();
-  row->setTitle(title);
-  if (!subtitle.isEmpty()) row->setSubtitle(subtitle);
-  if (icon != IconId::None) row->setIcon(icon, ColorRole::TextMuted);
-  row->setRange(minVal, maxVal);
-  row->setStep(step);
-  row->setDecimals(decimals);
-  row->setUnitSuffix(unitSuffix);
-  row->setSliderWidth(182.0);
-  row->setValue(initial);
-  row->setOnValueChanged(std::move(onChanged));
-  row->setEnabled(enabled);
-  row->slider()->setEnabled(enabled);
+  auto* row = lerp::kit::ui::SliderRow(title)
+                  .range(minVal, maxVal)
+                  .step(step)
+                  .decimals(decimals)
+                  .unitSuffix(unitSuffix)
+                  .sliderWidth(182.0)
+                  .value(initial)
+                  .onValueChanged(std::move(onChanged))
+                  .enabled(enabled)
+                  .also([&](SliderRow* r) {
+                    if (!subtitle.isEmpty()) r->setSubtitle(subtitle);
+                    if (icon != IconId::None) r->setIcon(icon, ColorRole::TextMuted);
+                    r->slider()->setEnabled(enabled);
+                  })
+                  .get();
   group->addRow(row);
   return row;
 }
@@ -169,48 +179,46 @@ inline SliderHandle addFormattedSliderRow(PreferencesGroup* group, const QString
                                           std::function<void(double)> onChanged,
                                           const QString& leftEnd = {}, const QString& rightEnd = {},
                                           bool enabled = true, IconId icon = IconId::None) {
-  auto* right = new FlexItem(FlexDirection::Row);
-  right->setAlign(leftEnd.isEmpty() && rightEnd.isEmpty() ? FlexAlign::Center : FlexAlign::Start);
-  right->setSpacing(Tokens::Space::Md);
+  const bool hasEnds = !leftEnd.isEmpty() || !rightEnd.isEmpty();
+  Slider* sl = nullptr;
+  Label* valLbl = nullptr;
 
-  auto* slCol = new FlexItem(FlexDirection::Column);
-  slCol->setSpacing(Tokens::Space::Xs);
-  slCol->setFixedWidth(182.0);
+  auto* slCol = lerp::kit::ui::VStack()
+                    .spacing(Tokens::Space::Xs)
+                    .fixedWidth(182.0)
+                    .children(
+                        lerp::kit::ui::Slider()
+                            .range(minVal, maxVal)
+                            .step(step)
+                            .value(initial)
+                            .enabled(enabled)
+                            .width(182.0)
+                            .ref(sl),
+                        lerp::kit::ui::When(hasEnds, [&]() {
+                          return lerp::kit::ui::HStack().children(
+                              lerp::kit::ui::Text(leftEnd)
+                                  .fontSize(Tokens::Type::Caption)
+                                  .color(ColorRole::TextSubtle)
+                                  .grow(1.0),
+                              lerp::kit::ui::Text(rightEnd)
+                                  .fontSize(Tokens::Type::Caption)
+                                  .color(ColorRole::TextSubtle)
+                                  .align(TextAlign::End));
+                        }))
+                    .get();
 
-  auto* sl = new Slider();
-  sl->setRange(minVal, maxVal);
-  sl->setStep(step);
-  sl->setValue(initial);
-  sl->setEnabled(enabled);
-  sl->setImplicitWidth(182.0);
-  sl->setWidth(182.0);
-  slCol->addChild(sl, 0.0);
-
-  if (!leftEnd.isEmpty() || !rightEnd.isEmpty()) {
-    auto* endRow = new FlexItem(FlexDirection::Row);
-    auto* ll = new Label();
-    ll->setText(leftEnd);
-    ll->setFontSize(Tokens::Type::Caption);
-    ll->setColorRole(ColorRole::TextSubtle);
-    endRow->addChild(ll, 1.0);
-    auto* rl = new Label();
-    rl->setText(rightEnd);
-    rl->setFontSize(Tokens::Type::Caption);
-    rl->setColorRole(ColorRole::TextSubtle);
-    rl->setTextAlign(TextAlign::End);
-    endRow->addChild(rl, 0.0);
-    slCol->addChild(endRow, 0.0);
-  }
-  right->addChild(slCol, 0.0);
-
-  auto* valLbl = new Label();
-  valLbl->setText(fmtFn ? fmtFn(initial) : QString::number(initial));
-  valLbl->setFontSize(Tokens::Type::BodySm);
-  valLbl->setFontWeight(QFont::Medium);
-  valLbl->setColorRole(ColorRole::TextSecondary);
-  valLbl->setTextAlign(TextAlign::End);
-  valLbl->setFixedWidth(56.0);
-  right->addChild(valLbl, 0.0);
+  auto* right = lerp::kit::ui::HStack()
+                    .align(hasEnds ? FlexAlign::Start : FlexAlign::Center)
+                    .spacing(Tokens::Space::Md)
+                    .children(
+                        lerp::kit::ui::Child(slCol, 0.0),
+                        lerp::kit::ui::Text(fmtFn ? fmtFn(initial) : QString::number(initial))
+                            .font(Tokens::Type::BodySm, QFont::Medium)
+                            .color(ColorRole::TextSecondary)
+                            .align(TextAlign::End)
+                            .also([](Label* l) { l->setFixedWidth(56.0); })
+                            .ref(valLbl))
+                    .get();
 
   sl->setOnValueChanged([valLbl, fmtFn, cb = std::move(onChanged)](double v) {
     valLbl->setText(fmtFn ? fmtFn(v) : QString::number(v));
@@ -225,12 +233,12 @@ inline SliderHandle addFormattedSliderRow(PreferencesGroup* group, const QString
 // Read-only key/value ActionRow (sans-serif UI typography).
 inline Label* addValueRow(PreferencesGroup* group, const QString& title, const QString& value,
                           const QString& subtitle = {}, IconId icon = IconId::None) {
-  auto* v = new Label();
-  v->setText(value.isEmpty() ? QStringLiteral("—") : value);
-  v->setFontSize(Tokens::Type::BodySm);
-  v->setColorRole(ColorRole::TextSecondary);
-  v->setTextAlign(TextAlign::End);
-  v->setElide(TextElide::Left);
+  auto* v = lerp::kit::ui::Text(value.isEmpty() ? QStringLiteral("—") : value)
+                .fontSize(Tokens::Type::BodySm)
+                .color(ColorRole::TextSecondary)
+                .align(TextAlign::End)
+                .elide(TextElide::Left)
+                .get();
   addActionRow(group, title, subtitle, v, icon);
   return v;
 }
@@ -238,31 +246,28 @@ inline Label* addValueRow(PreferencesGroup* group, const QString& title, const Q
 // Navigation drill-down ActionRow with native chevron & click handler.
 inline ActionRow* addNavRow(PreferencesGroup* group, const QString& title, const QString& subtitle,
                             const QString& trailingText, IconId icon, std::function<void()> onClick) {
-  auto* row = new ActionRow();
-  row->setTitle(title);
-  if (!subtitle.isEmpty()) row->setSubtitle(subtitle);
-  if (icon != IconId::None) row->setIcon(icon, ColorRole::TextMuted);
-  if (!trailingText.isEmpty()) {
-    auto* tl = new Label();
-    tl->setText(trailingText);
-    tl->setFontSize(Tokens::Type::BodySm);
-    tl->setColorRole(ColorRole::TextSecondary);
-    row->addSuffix(tl);
-  }
-  row->setShowChevron(true);
-  row->setOnActivated(std::move(onClick));
+  auto* row = lerp::kit::ui::ActionRow(title)
+                  .chevron(true)
+                  .onActivated(std::move(onClick))
+                  .also([&](ActionRow* r) {
+                    if (!subtitle.isEmpty()) r->setSubtitle(subtitle);
+                    if (icon != IconId::None) r->setIcon(icon, ColorRole::TextMuted);
+                    if (!trailingText.isEmpty()) {
+                      r->addSuffix(lerp::kit::ui::Text(trailingText)
+                                       .fontSize(Tokens::Type::BodySm)
+                                       .color(ColorRole::TextSecondary)
+                                       .get());
+                    }
+                  })
+                  .get();
   group->addRow(row);
   return row;
 }
 
 // Loading placeholder ActionRow with live Spinner.
 inline ActionRow* addLoadingRow(PreferencesGroup* group, const QString& text) {
-  auto* sp = new Spinner();
-  sp->setSize(16.0);
-  sp->setColorRole(ColorRole::TextMuted);
-  auto* row = new ActionRow();
-  row->setTitle(text);
-  row->addPrefix(sp);
+  auto* sp = lerp::kit::ui::Spinner(16.0).color(ColorRole::TextMuted).get();
+  auto* row = lerp::kit::ui::ActionRow(text).prefix(sp).get();
   group->addRow(row);
   return row;
 }
@@ -271,11 +276,13 @@ inline ActionRow* addLoadingRow(PreferencesGroup* group, const QString& text) {
 inline ButtonRow* addButtonRow(PreferencesGroup* group, const QString& title, RowTone tone,
                                std::function<void()> onActivated,
                                IconId startIcon = IconId::None) {
-  auto* row = new ButtonRow();
-  row->setTitle(title);
-  row->setTone(tone);
-  if (startIcon != IconId::None) row->setStartIcon(startIcon);
-  row->setOnActivated(std::move(onActivated));
+  auto* row = lerp::kit::ui::ButtonRow(title)
+                  .tone(tone)
+                  .onActivated(std::move(onActivated))
+                  .also([startIcon](ButtonRow* r) {
+                    if (startIcon != IconId::None) r->setStartIcon(startIcon);
+                  })
+                  .get();
   group->addRow(row);
   return row;
 }
@@ -290,25 +297,25 @@ inline FlexItem* makeStatusPill(const QString& text, ColorRole bg = ColorRole::S
 
 inline Button* makeActionButton(const QString& text, ButtonVariant variant, std::function<void()> cb,
                                 qreal height = Tokens::ControlSize::Sm) {
-  auto* b = new Button();
-  b->setText(text);
-  b->setFontSize(Tokens::Type::BodySm);
-  b->setFontWeight(QFont::Medium);
-  b->setVariant(variant == ButtonVariant::Subtle ? ButtonVariant::Secondary : variant);
-  b->setRadius(Tokens::Radius::Md);
-  b->setControlHeight(height);
-  b->setOnClick(std::move(cb));
-  return b;
+  return lerp::kit::ui::Button(text)
+      .font(Tokens::Type::BodySm, QFont::Medium)
+      .variant(variant == ButtonVariant::Subtle ? ButtonVariant::Secondary : variant)
+      .radius(Tokens::Radius::Md)
+      .controlHeight(height)
+      .onClick(std::move(cb))
+      .get();
 }
 
 // Compact StatusPage empty state embedded cleanly inside a PreferencesGroup.
 inline StatusPage* addEmptyStatusRow(PreferencesGroup* group, IconId icon, const QString& title,
                                      const QString& description = {}) {
-  auto* sp = new StatusPage();
-  sp->setCompact(true);
-  sp->setIcon(icon, ColorRole::TextMuted);
-  sp->setTitle(title);
-  if (!description.isEmpty()) sp->setDescription(description);
+  auto* sp = lerp::kit::ui::StatusPage(title)
+                 .compact(true)
+                 .icon(icon, ColorRole::TextMuted)
+                 .also([&](StatusPage* s) {
+                   if (!description.isEmpty()) s->setDescription(description);
+                 })
+                 .get();
   group->addRow(sp);
   return sp;
 }
@@ -317,12 +324,14 @@ inline StatusPage* addEmptyStatusRow(PreferencesGroup* group, IconId icon, const
 inline Card* makeStatusCard(FlexItem* parent, IconId icon, const QString& title,
                             const QString& description, const QString& ctaLabel = {},
                             std::function<void()> onCta = {}) {
-  auto* sp = new StatusPage();
-  sp->setCompact(true);
-  sp->setIcon(icon, ColorRole::TextMuted);
-  sp->setTitle(title);
-  if (!description.isEmpty()) sp->setDescription(description);
-  if (!ctaLabel.isEmpty() && onCta) sp->setPrimaryAction(ctaLabel, std::move(onCta));
+  auto* sp = lerp::kit::ui::StatusPage(title)
+                 .compact(true)
+                 .icon(icon, ColorRole::TextMuted)
+                 .also([&](StatusPage* s) {
+                   if (!description.isEmpty()) s->setDescription(description);
+                   if (!ctaLabel.isEmpty() && onCta) s->setPrimaryAction(ctaLabel, std::move(onCta));
+                 })
+                 .get();
   return makeContentCard(parent, sp);
 }
 
@@ -357,18 +366,18 @@ struct SpinnerActionHandle {
 inline SpinnerActionHandle makeSpinnerAction(const QString& label,
                                              std::function<void()> onClick = {},
                                              ButtonVariant variant = ButtonVariant::Utility) {
-  auto* wrap = new FlexItem(FlexDirection::Row);
-  wrap->setAlign(FlexAlign::Center);
-  wrap->setSpacing(Tokens::Space::Sm);
-
-  auto* sp = new Spinner();
-  sp->setSize(14.0);
-  sp->setSpinning(false);
-  sp->setVisible(false);
-  wrap->addChild(sp, 0.0);
-
+  Spinner* sp = nullptr;
   auto* btn = makeActionButton(label, variant, std::move(onClick), Tokens::ControlSize::Sm);
-  wrap->addChild(btn, 0.0);
+  auto* wrap = lerp::kit::ui::HStack()
+                   .align(FlexAlign::Center)
+                   .spacing(Tokens::Space::Sm)
+                   .children(
+                       lerp::kit::ui::Spinner(14.0)
+                           .spinning(false)
+                           .visible(false)
+                           .ref(sp),
+                       lerp::kit::ui::Child(btn, 0.0))
+                   .get();
   return {wrap, sp, btn};
 }
 

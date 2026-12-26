@@ -5,7 +5,7 @@
 #include "SettingsPages.hpp"
 #include "SettingsUiHelpers.hpp"
 #include "lerp/kit/AppEntry.hpp"
-#include "lerp/kit/LerpKit.hpp"
+#include <lerp/kit/UI.hpp>
 
 #include <QKeySequence>
 #include <QString>
@@ -189,85 +189,87 @@ private:
 
   void buildUi() {
     // LEFT SIDEBAR: Full-height #121212 native Sidebar from y = 0
-    m_sidebar = new Sidebar();
-    m_sidebar->setOnSelected([this](const QString& id) {
-      openRoute(id, {}, true);
-      if (m_split && m_split->isCollapsed()) m_split->setShowSidebar(false);
-    });
-
     auto* searchBtn = makeIconButton(IconId::Search, [this]() { openSearch(); },
                                      Tokens::ControlSize::Sm, 15.0, ButtonVariant::Ghost);
-    m_sideRest = m_sidebar->setTitleHeader(m_win, QStringLiteral("Settings"), searchBtn);
-
-    m_sideSearchRow = new FlexItem(FlexDirection::Row);
-    m_sideSearchRow->setFixedHeight(Tokens::ControlSize::Header);
-    m_sideSearchRow->setPadding(Tokens::Space::None, Tokens::Space::Md);
-    m_sideSearchRow->setSpacing(Tokens::Space::Xs);
-    m_sideSearchRow->setAlign(FlexAlign::Center);
-    m_sideSearchRow->setVisibleInLayout(false);
-    m_win->attachDragArea(m_sideSearchRow);
-
-    m_searchField = new SearchField();
-    m_searchField->setPlaceholder(QStringLiteral("Search settings…"));
-    m_searchField->setShowNavigation(false);
-    m_searchField->setOnTextChanged([this](const QString& q) {
-      m_searchQuery = q.trimmed().toLower();
-      rebuildSidebarNav();
-    });
-    m_sideSearchRow->addChild(m_searchField, 1.0);
+    m_sidebar = lerp::kit::ui::Sidebar()
+                    .onSelected([this](const QString& id) {
+                      openRoute(id, {}, true);
+                      if (m_split && m_split->isCollapsed()) m_split->setShowSidebar(false);
+                    })
+                    .also([this, searchBtn](Sidebar* sb) {
+                      m_sideRest = sb->setTitleHeader(m_win, QStringLiteral("Settings"), searchBtn);
+                    })
+                    .get();
 
     auto* closeSearchBtn = makeIconButton(IconId::X, [this]() { closeSearch(); },
                                           Tokens::ControlSize::Sm, 13.0, ButtonVariant::Ghost);
-    m_sideSearchRow->addChild(closeSearchBtn, 0.0);
+    m_sideSearchRow = lerp::kit::ui::HStack()
+                          .fixedHeight(Tokens::ControlSize::Header)
+                          .padding(Tokens::Space::None, Tokens::Space::Md)
+                          .spacing(Tokens::Space::Xs)
+                          .align(FlexAlign::Center)
+                          .visible(false)
+                          .also([this](FlexItem* row) { m_win->attachDragArea(row); })
+                          .children(
+                              lerp::kit::ui::SearchField(QStringLiteral("Search settings…"))
+                                  .showNavigation(false)
+                                  .onTextChanged([this](const QString& q) {
+                                    m_searchQuery = q.trimmed().toLower();
+                                    rebuildSidebarNav();
+                                  })
+                                  .ref(m_searchField)
+                                  .grow(1.0),
+                              lerp::kit::ui::Child(closeSearchBtn, 0.0))
+                          .get();
     if (auto* hdrSlot = qobject_cast<FlexItem*>(m_sideRest->parentItem())) {
       hdrSlot->addChild(m_sideSearchRow, 0.0);
     }
 
     // RIGHT PANE: Native HeaderBar + PreferencesPage
-    auto* rightCol = new FlexItem(FlexDirection::Column);
-    rightCol->setBackground(ColorRole::WindowBg, Tokens::Radius::None);
-
-    m_headerBar = new HeaderBar();
-    m_headerBar->setHeightPx(Tokens::ControlSize::Header);
-    m_headerBar->attachToWindow(m_win, /*showWindowControls=*/true);
-
     m_sidebarToggleBtn = makeIconButton(IconId::PanelLeft, [this]() {
       if (m_split) m_split->toggleSidebar();
     }, Tokens::ControlSize::Sm, 16.0, ButtonVariant::Ghost);
     m_sidebarToggleBtn->setVisibleInLayout(false);
-    m_headerBar->left()->addChild(m_sidebarToggleBtn, 0.0);
 
     m_backBtn = makeIconButton(IconId::ChevL, [this]() { goBackOrParent(); },
                                Tokens::ControlSize::Sm, 17.0, ButtonVariant::Ghost);
     m_backBtn->setVisibleInLayout(false);
-    m_headerBar->left()->addChild(m_backBtn, 0.0);
 
-    m_breadcrumbs = new BreadcrumbBar();
-    m_breadcrumbs->setVisibleInLayout(false);
-    m_breadcrumbs->setOnCrumbClicked([this](int, const QString& id) {
-      if (!id.isEmpty() && id != activeRouteId()) openRoute(id, {}, true);
-    });
-    m_headerBar->left()->addChild(m_breadcrumbs, 0.0);
-
-    m_windowTitle = new WindowTitle();
-    m_windowTitle->setTitle(QStringLiteral("Appearance"));
-    m_headerBar->center()->addChild(m_windowTitle, 0.0);
-
-    rightCol->addChild(m_headerBar, 0.0);
-
-    m_page = new PreferencesPage();
-    m_page->setMaximumWidth(720.0);
-    rightCol->addChild(m_page, 1.0);
+    auto* rightCol = lerp::kit::ui::VStack()
+                         .bg(ColorRole::WindowBg, Tokens::Radius::None)
+                         .children(
+                             lerp::kit::ui::HeaderBar()
+                                 .heightPx(Tokens::ControlSize::Header)
+                                 .attachTo(m_win, /*showControls=*/true)
+                                 .left(
+                                     lerp::kit::ui::Child(m_sidebarToggleBtn, 0.0),
+                                     lerp::kit::ui::Child(m_backBtn, 0.0),
+                                     lerp::kit::ui::BreadcrumbBar()
+                                         .also([](BreadcrumbBar* b) { b->setVisibleInLayout(false); })
+                                         .onCrumbClicked([this](int, const QString& id) {
+                                           if (!id.isEmpty() && id != activeRouteId()) openRoute(id, {}, true);
+                                         })
+                                         .ref(m_breadcrumbs))
+                                 .center(
+                                     lerp::kit::ui::WindowTitle(QStringLiteral("Appearance"))
+                                         .ref(m_windowTitle))
+                                 .ref(m_headerBar),
+                             lerp::kit::ui::PreferencesPage()
+                                 .maxWidth(720.0)
+                                 .ref(m_page)
+                                 .grow(1.0))
+                         .get();
 
     // RESPONSIVE SPLIT: OverlaySplitView (collapses to drawer < 720px)
-    m_split = new OverlaySplitView();
-    m_split->setCollapseBreakpoint(720.0);
-    m_split->setSidebar(m_sidebar, 232.0);
-    m_split->setContent(rightCol);
-    m_split->setFrostedSidebar(true);
-    m_split->setOnCollapsedChanged([this](bool collapsed) {
-      if (m_sidebarToggleBtn) m_sidebarToggleBtn->setVisibleInLayout(collapsed);
-    });
+    m_split = lerp::kit::ui::OverlaySplitView()
+                  .collapseBreakpoint(720.0)
+                  .sidebar(m_sidebar, 232.0)
+                  .content(rightCol)
+                  .frostedSidebar(true)
+                  .onCollapsedChanged([this](bool collapsed) {
+                    if (m_sidebarToggleBtn) m_sidebarToggleBtn->setVisibleInLayout(collapsed);
+                  })
+                  .get();
     m_win->contentRoot()->addChild(m_split, 1.0);
   }
 
