@@ -8,41 +8,31 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(LerpKit 1.0 REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS DBus)
 
-set(LERP_SETTINGS_CORE_DIR
-  "${CMAKE_CURRENT_SOURCE_DIR}/../lerp/core/settings-core"
-  CACHE PATH "Path to lerp/core/settings-core source tree"
-)
+set(LERP_CORE_PREFIX "${CMAKE_INSTALL_PREFIX}" CACHE PATH "Prefix containing liblerp-* and include/lerp/core")
+if(NOT EXISTS "${LERP_CORE_PREFIX}/include/lerp/core/TypedSettings.h")
+  set(LERP_CORE_PREFIX "$ENV{HOME}/.local")
+endif()
 
-if(NOT EXISTS "${LERP_SETTINGS_CORE_DIR}/src/SettingsClient.h")
+set(_core_inc "${LERP_CORE_PREFIX}/include/lerp/core")
+if(NOT EXISTS "${_core_inc}/SettingsClient.h")
   message(FATAL_ERROR
-    "Could not find lerp/core/settings-core headers at ${LERP_SETTINGS_CORE_DIR}/src. "
-    "Set -DLERP_SETTINGS_CORE_DIR=/path/to/lerp/core/settings-core."
+    "Could not find installed LerpCore headers at ${_core_inc}. "
+    "Build and install lerp/core first (cmake --install lerp/core/build --prefix ~/.local)."
   )
 endif()
 
-set(_lib_base "${CMAKE_INSTALL_PREFIX}/lib")
-set(_build_dir "${LERP_SETTINGS_CORE_DIR}/build")
-
 find_library(LERP_SETTINGS_CORE_LIB lerp-settings-core
-  HINTS "${_lib_base}" "${_build_dir}"
-  NO_DEFAULT_PATH
+  HINTS "${LERP_CORE_PREFIX}/lib" "${LERP_CORE_PREFIX}/lib64"
+  REQUIRED
 )
 find_library(LERP_SYSTEM_CORE_LIB lerp-system-core
-  HINTS "${_lib_base}" "${_build_dir}"
-  NO_DEFAULT_PATH
+  HINTS "${LERP_CORE_PREFIX}/lib" "${LERP_CORE_PREFIX}/lib64"
+  REQUIRED
 )
 find_library(LERP_SYSTEM_BRIDGES_LIB lerp-system-bridges
-  HINTS "${_lib_base}" "${_build_dir}"
-  NO_DEFAULT_PATH
+  HINTS "${LERP_CORE_PREFIX}/lib" "${LERP_CORE_PREFIX}/lib64"
+  REQUIRED
 )
-
-foreach(_var LERP_SETTINGS_CORE_LIB LERP_SYSTEM_CORE_LIB LERP_SYSTEM_BRIDGES_LIB)
-  if(NOT ${_var})
-    message(FATAL_ERROR
-      "Missing settings-core library ${_var}. Build and install lerp/core/settings-core first."
-    )
-  endif()
-endforeach()
 
 get_filename_component(_rpath_settings "${LERP_SETTINGS_CORE_LIB}" DIRECTORY)
 get_filename_component(_rpath_system "${LERP_SYSTEM_CORE_LIB}" DIRECTORY)
@@ -60,10 +50,10 @@ lerpkit_add_app(settings
     src/PagesConnectivity.cpp
     src/PagesPowerInput.cpp
     src/PagesSystem.cpp
+    src/PagesPlugins.cpp
   INCLUDES
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${LERP_SETTINGS_CORE_DIR}/src"
-    "${LERP_SETTINGS_CORE_DIR}/build"
+    "${_core_inc}"
   EXTRA_LIBS
     Lerp::Kit
     Qt6::DBus
