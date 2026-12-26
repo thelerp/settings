@@ -3,6 +3,9 @@
 
 #include "PowerBridge.h"
 #include "PrintersBridge.h"
+#include "SystemTypes.hpp"
+
+#include <lerp/kit/UI.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -17,38 +20,37 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
   auto* pwr = be->power();
 
   // Battery ProgressBar card (visible only when a battery is installed)
-  auto* batBody = new FlexItem(FlexDirection::Column);
-  batBody->setSpacing(Tokens::Space::Sm);
-
-  auto* batTop = new FlexItem(FlexDirection::Row);
-  batTop->setAlign(FlexAlign::Center);
-  auto* batStateLbl = new Label();
-  batStateLbl->setText(QStringLiteral("Battery"));
-  batStateLbl->setFontSize(Tokens::Type::BodySm);
-  batStateLbl->setFontWeight(QFont::Medium);
-  batStateLbl->setColorRole(ColorRole::Text);
-  batTop->addChild(batStateLbl, 1.0);
-  auto* batPctLbl = new Label();
-  batPctLbl->setText(QStringLiteral("0%"));
-  batPctLbl->setFontSize(Tokens::Type::BodySm);
-  batPctLbl->setFontWeight(QFont::Medium);
-  batPctLbl->setColorRole(ColorRole::TextSecondary);
-  batTop->addChild(batPctLbl, 0.0);
-  batBody->addChild(batTop, 0.0);
-
-  auto* batBar = new ProgressBar();
-  batBar->setBarHeight(6.0);
-  batBar->setFraction(0.0);
-  batBody->addChild(batBar, 0.0);
+  Label* batStateLbl = nullptr;
+  Label* batPctLbl = nullptr;
+  ProgressBar* batBar = nullptr;
+  auto* batBody = lerp::kit::ui::VStack()
+                      .spacing(Tokens::Space::Sm)
+                      .children(
+                          lerp::kit::ui::HStack()
+                              .align(FlexAlign::Center)
+                              .children(
+                                  lerp::kit::ui::Text(QStringLiteral("Battery"))
+                                      .font(Tokens::Type::BodySm, QFont::Medium)
+                                      .color(ColorRole::Text)
+                                      .ref(batStateLbl)
+                                      .grow(1.0),
+                                  lerp::kit::ui::Text(QStringLiteral("0%"))
+                                      .font(Tokens::Type::BodySm, QFont::Medium)
+                                      .color(ColorRole::TextSecondary)
+                                      .ref(batPctLbl)),
+                          lerp::kit::ui::ProgressBar(0.0)
+                              .barHeight(6.0)
+                              .ref(batBar))
+                      .get();
 
   auto* batCard = makeContentCard(root, batBody);
   batCard->setVisibleInLayout(false);
 
   // Desktop AC Hero Card (visible when no battery is present)
-  auto* acCard = new Card();
-  acCard->setIcon(IconId::Zap, ColorRole::TextMuted);
-  acCard->setTitle(QStringLiteral("AC Power"));
-  acCard->setSubtitle(QStringLiteral("Desktop power supply connected · No battery detected"));
+  auto* acCard = lerp::kit::ui::Card(QStringLiteral("AC Power"))
+                     .icon(IconId::Zap, ColorRole::TextMuted)
+                     .subtitle(QStringLiteral("Desktop power supply connected · No battery detected"))
+                     .get();
   root->addChild(acCard, 0.0);
 
   // Power Mode Group
@@ -71,19 +73,21 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
       },
       IconId::Zap);
 
-  addSwitchRow(profGroup, QStringLiteral("Keep awake"),
-               QStringLiteral("Prevent idle dimming and automatic sleep"),
-               be->getBool(QStringLiteral("power"), QStringLiteral("keepAwake"), false),
-               [be](bool on) { be->set(QStringLiteral("power"), QStringLiteral("keepAwake"), on); });
+  profGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Keep awake"))
+          .subtitle(QStringLiteral("Prevent idle dimming and automatic sleep"))
+          .bindChecked(SettingsCore::bind(be->settings().power().keepAwake, ctx.pageScope))
+          .get());
 
   // Battery-only display group (hidden on desktops without a battery)
   auto* batDisplayGroup = makeGroup(root, QStringLiteral("Battery Indicator"));
   batDisplayGroup->setVisibleInLayout(false);
-  addSwitchRow(batDisplayGroup, QStringLiteral("Show battery percentage"),
-               QStringLiteral("Display exact percentage beside the battery icon in the menu bar"),
-               be->getBool(QStringLiteral("bar"), QStringLiteral("showBatteryPercent"), true),
-               [be](bool on) { be->set(QStringLiteral("bar"), QStringLiteral("showBatteryPercent"), on); },
-               IconId::Battery);
+  batDisplayGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show battery percentage"))
+          .subtitle(QStringLiteral("Display exact percentage beside the battery icon in the menu bar"))
+          .icon(IconId::Battery, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(be->settings().bar().showBatteryPercent, ctx.pageScope))
+          .get());
 
   // Charge threshold group (hidden unless hardware reports support)
   auto* threshGroup = makeGroup(root, QStringLiteral("Battery Health"));
@@ -96,35 +100,34 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
 
   // Game Mode Group
   auto* gameGroup = makeGroup(root, QStringLiteral("Game Mode"));
-  addSwitchRow(gameGroup, QStringLiteral("Game mode"),
-               QStringLiteral("Reduce compositor overhead and silence background animations"),
-               be->getBool(QStringLiteral("system"), QStringLiteral("gamingMode"), false),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("gamingMode"), on); },
-               IconId::Gamepad);
-  addSwitchRow(gameGroup, QStringLiteral("Automatic game mode"),
-               QStringLiteral("Enable Game Mode automatically when a fullscreen game launches"),
-               be->getBool(QStringLiteral("system"), QStringLiteral("gamingAuto"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("gamingAuto"), on); });
+  gameGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Game mode"))
+          .subtitle(QStringLiteral("Reduce compositor overhead and silence background animations"))
+          .icon(IconId::Gamepad, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(be->settings().system().gamingMode, ctx.pageScope))
+          .get());
+  gameGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Automatic game mode"))
+          .subtitle(QStringLiteral("Enable Game Mode automatically when a fullscreen game launches"))
+          .bindChecked(SettingsCore::bind(be->settings().system().gamingAuto, ctx.pageScope))
+          .get());
 
-  QObject::connect(pwr, &PowerBridge::batteryReady, ctx.pageScope,
+  QObject::connect(pwr, &PowerBridge::batteryStateReady, ctx.pageScope,
                    [batCard, acCard, batStateLbl, batPctLbl, batBar,
-                    batDisplayGroup, threshGroup, threshSlider](const QVariantMap& info) {
-                     const bool present = info.value(QStringLiteral("present")).toBool();
+                    batDisplayGroup, threshGroup, threshSlider](const lerp::core::BatteryInfo& info) {
+                     const bool present = info.present;
                      batCard->setVisibleInLayout(present);
                      acCard->setVisibleInLayout(!present);
                      batDisplayGroup->setVisibleInLayout(present);
 
-                     const int limVal = info.value(QStringLiteral("limit"),
-                                                   info.value(QStringLiteral("chargeEndThreshold"), -1)).toInt();
-                     const QString limPath = info.value(QStringLiteral("limitPath")).toString();
-                     const bool threshSup = present && (info.value(QStringLiteral("chargeThresholdSupported")).toBool() ||
-                                                        (limVal >= 0 && !limPath.isEmpty()));
+                     const int limVal = info.limit >= 0 ? info.limit : info.chargeEndThreshold;
+                     const bool threshSup = present && (info.chargeThresholdSupported ||
+                                                        (limVal >= 0 && !info.limitPath.isEmpty()));
                      threshGroup->setVisibleInLayout(threshSup);
                      if (!present) return;
 
-                     const int pct = info.value(QStringLiteral("percent")).toInt();
-                     const QString status = info.value(QStringLiteral("status")).toString();
-                     batStateLbl->setText(status.isEmpty() ? QStringLiteral("Battery") : status);
+                     const int pct = info.percent;
+                     batStateLbl->setText(info.status.isEmpty() ? QStringLiteral("Battery") : info.status);
                      batPctLbl->setText(QStringLiteral("%1%").arg(pct));
                      batBar->setFraction(std::clamp(pct / 100.0, 0.0, 1.0));
                      batBar->setColorRole(pct <= 20 ? ColorRole::Danger : ColorRole::Accent);
@@ -134,17 +137,17 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
                      }
                    });
 
-  QObject::connect(pwr, &PowerBridge::powerProfileReady, ctx.pageScope,
-                   [profRow, profKeys](const QVariantMap& info) {
-                     const bool avail = info.value(QStringLiteral("available")).toBool();
+  QObject::connect(pwr, &PowerBridge::powerProfileInfoReady, ctx.pageScope,
+                   [profRow, profKeys](const lerp::core::PowerProfileInfo& info) {
+                     const bool avail = info.available;
                      profRow->comboBox()->setEnabled(avail);
                      profRow->setEnabled(avail);
                      profRow->setSubtitle(avail
                                               ? QStringLiteral("Balance performance, acoustics, and power draw")
                                               : QStringLiteral("Install power-profiles-daemon to switch system profiles"));
-                     const QString active = info.value(QStringLiteral("activeProfile"),
-                                                       info.value(QStringLiteral("active"), QStringLiteral("balanced")))
-                                                .toString();
+                     const QString active = info.activeProfile.isEmpty()
+                                                ? QStringLiteral("balanced")
+                                                : info.activeProfile;
                      for (int i = 0; i < static_cast<int>(profKeys.size()); ++i) {
                        if (profKeys[static_cast<std::size_t>(i)] == active) {
                          profRow->setSelectedIndex(i);
@@ -159,25 +162,29 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
 
 // Keyboard Page
 void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& inp = ctx.backend->settings().input();
   auto* g1 = makeGroup(root, QStringLiteral("Typing & Repeat"));
-  addNativeSliderRow(
-      g1, QStringLiteral("Key repeat rate"),
-      QStringLiteral("Characters per second when holding a key"),
-      15, 80, 5, be->getInt(QStringLiteral("input"), QStringLiteral("kbRepeatRate"), 35),
-      QStringLiteral("/s"), 0,
-      [be](double v) {
-        be->set(QStringLiteral("input"), QStringLiteral("kbRepeatRate"), static_cast<int>(std::lround(v)));
-      },
-      IconId::Keyboard);
-  addNativeSliderRow(
-      g1, QStringLiteral("Delay until repeat"),
-      QStringLiteral("Milliseconds before held keys start repeating"),
-      150, 700, 25, be->getInt(QStringLiteral("input"), QStringLiteral("kbRepeatDelay"), 250),
-      QStringLiteral("ms"), 0,
-      [be](double v) {
-        be->set(QStringLiteral("input"), QStringLiteral("kbRepeatDelay"), static_cast<int>(std::lround(v)));
-      });
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Key repeat rate"))
+          .subtitle(QStringLiteral("Characters per second when holding a key"))
+          .icon(IconId::Keyboard, ColorRole::TextMuted)
+          .range(15, 80)
+          .step(5)
+          .decimals(0)
+          .unitSuffix(QStringLiteral("/s"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDoubleDebounced(inp.kbRepeatRate, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Delay until repeat"))
+          .subtitle(QStringLiteral("Milliseconds before held keys start repeating"))
+          .range(150, 700)
+          .step(25)
+          .decimals(0)
+          .unitSuffix(QStringLiteral("ms"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDoubleDebounced(inp.kbRepeatDelay, ctx.pageScope))
+          .get());
 
   auto* g2 = makeGroup(root, QStringLiteral("Input Sources"));
   std::vector<QString> layoutLabels = {
@@ -189,7 +196,7 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
       QStringLiteral("us"), QStringLiteral("us,ara"), QStringLiteral("us,fr"),
       QStringLiteral("us,de"), QStringLiteral("us,es"), QStringLiteral("us,ru"),
   };
-  const QString curLayout = be->getString(QStringLiteral("input"), QStringLiteral("kbLayout")).trimmed();
+  const QString curLayout = inp.kbLayout.get().trimmed();
   int lIdx = 0;
   if (!curLayout.isEmpty()) {
     bool found = false;
@@ -206,19 +213,28 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
       lIdx = 0;
     }
   }
-  addComboRow(g2, QStringLiteral("Keyboard layouts"),
-              QStringLiteral("XKB layouts cycled with Alt+Shift"), layoutLabels, lIdx,
-              [be, layoutVals](int i) {
-                if (i < 0 || i >= static_cast<int>(layoutVals.size())) return;
-                be->set(QStringLiteral("input"), QStringLiteral("kbLayout"), layoutVals[static_cast<std::size_t>(i)]);
-              },
-              IconId::Globe);
+  auto* layoutCombo = addComboRow(g2, QStringLiteral("Keyboard layouts"),
+                                  QStringLiteral("XKB layouts cycled with Alt+Shift"), layoutLabels, lIdx,
+                                  [&inp, layoutVals](int i) {
+                                    if (i < 0 || i >= static_cast<int>(layoutVals.size())) return;
+                                    inp.kbLayout.set(layoutVals[static_cast<std::size_t>(i)]);
+                                  },
+                                  IconId::Globe);
+  inp.kbLayout.observe(ctx.pageScope, [layoutCombo, layoutVals](const QString& cur) {
+    const QString trimmed = cur.trimmed();
+    for (int i = 0; i < static_cast<int>(layoutVals.size()); ++i) {
+      if (layoutVals[static_cast<std::size_t>(i)] == trimmed) {
+        layoutCombo->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
 
-  const QString kbOpt = be->getString(QStringLiteral("input"), QStringLiteral("kbOptions"),
-                                      QStringLiteral("grp:alt_shift_toggle"));
+  const QString kbOpt = inp.kbOptions.get().isEmpty()
+                            ? QStringLiteral("grp:alt_shift_toggle")
+                            : inp.kbOptions.get();
   if (kbOpt == QLatin1String("grp:alt_shift_toggle")) {
-    auto* sc = new ShortcutLabel();
-    sc->setShortcut(QStringLiteral("Alt+Shift"));
+    auto* sc = lerp::kit::ui::ShortcutLabel(QStringLiteral("Alt+Shift")).get();
     addActionRow(g2, QStringLiteral("Layout switch shortcut"), kbOpt, sc);
   } else {
     addValueRow(g2, QStringLiteral("Layout switch shortcut"), kbOpt);
@@ -227,95 +243,106 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
 
 // Mouse Page
 void buildMousePage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& inp = ctx.backend->settings().input();
   auto* g1 = makeGroup(root, QStringLiteral("Pointer"));
-  addNativeSliderRow(
-      g1, QStringLiteral("Tracking speed"),
-      QStringLiteral("Pointer sensitivity across displays"),
-      -1.0, 1.0, 0.1, be->getDouble(QStringLiteral("input"), QStringLiteral("mouseSens"), 0.0),
-      {}, 1,
-      [be](double v) {
-        be->set(QStringLiteral("input"), QStringLiteral("mouseSens"), v);
-      },
-      IconId::Mouse);
-  addSwitchRow(g1, QStringLiteral("Natural scrolling"),
-               QStringLiteral("Content tracks finger and wheel direction"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("mouseNatural"), false),
-               [be](bool on) {
-                 be->set(QStringLiteral("input"), QStringLiteral("mouseNatural"), on);
-               });
+  g1->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Tracking speed"))
+          .subtitle(QStringLiteral("Pointer sensitivity across displays"))
+          .icon(IconId::Mouse, ColorRole::TextMuted)
+          .range(-1.0, 1.0)
+          .step(0.1)
+          .decimals(1)
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDebounced(inp.mouseSens, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Natural scrolling"))
+          .subtitle(QStringLiteral("Content tracks finger and wheel direction"))
+          .bindChecked(SettingsCore::bind(inp.mouseNatural, ctx.pageScope))
+          .get());
 }
 
 // Trackpad Page
 void buildTrackpadPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& inp = ctx.backend->settings().input();
   auto* g1 = makeGroup(root, QStringLiteral("Point & Click"));
-  addSwitchRow(g1, QStringLiteral("Tap to click"),
-               QStringLiteral("Tap with one finger to click"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpTap"), true),
-               [be](bool on) {
-                 be->set(QStringLiteral("input"), QStringLiteral("tpTap"), on);
-               },
-               IconId::Trackpad);
-  addSwitchRow(g1, QStringLiteral("Tap and drag"),
-               QStringLiteral("Double-tap and hold to drag items"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpTapAndDrag"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpTapAndDrag"), on); });
-  addSwitchRow(g1, QStringLiteral("Two-finger secondary click"),
-               QStringLiteral("Press with two fingers for right-click"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpClickfinger"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpClickfinger"), on); });
-  addSwitchRow(g1, QStringLiteral("Three-finger drag"),
-               QStringLiteral("Move windows and selections with three fingers"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpThreeFingerDrag"), false),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpThreeFingerDrag"), on); });
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Tap to click"))
+          .subtitle(QStringLiteral("Tap with one finger to click"))
+          .icon(IconId::Trackpad, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(inp.tpTap, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Tap and drag"))
+          .subtitle(QStringLiteral("Double-tap and hold to drag items"))
+          .bindChecked(SettingsCore::bind(inp.tpTapAndDrag, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Two-finger secondary click"))
+          .subtitle(QStringLiteral("Press with two fingers for right-click"))
+          .bindChecked(SettingsCore::bind(inp.tpClickfinger, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Three-finger drag"))
+          .subtitle(QStringLiteral("Move windows and selections with three fingers"))
+          .bindChecked(SettingsCore::bind(inp.tpThreeFingerDrag, ctx.pageScope))
+          .get());
 
   auto* g2 = makeGroup(root, QStringLiteral("Scroll & Palm Rejection"));
-  addSwitchRow(g2, QStringLiteral("Natural scrolling"),
-               QStringLiteral("Content tracks finger movement"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpNatural"), true),
-               [be](bool on) {
-                 be->set(QStringLiteral("input"), QStringLiteral("tpNatural"), on);
-               });
-  addNativeSliderRow(
-      g2, QStringLiteral("Scroll speed"), {}, 0.2, 2.0, 0.1,
-      be->getDouble(QStringLiteral("input"), QStringLiteral("tpScroll"), 0.7), QStringLiteral("×"), 1,
-      [be](double v) {
-        be->set(QStringLiteral("input"), QStringLiteral("tpScroll"), v);
-      });
-  addSwitchRow(g2, QStringLiteral("Disable while typing"),
-               QStringLiteral("Ignore accidental palm brushes while typing"),
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpDwt"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpDwt"), on); });
-  addSwitchRow(g2, QStringLiteral("Disable when external mouse connected"), {},
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpDisableOnMouse"), false),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpDisableOnMouse"), on); });
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Natural scrolling"))
+          .subtitle(QStringLiteral("Content tracks finger movement"))
+          .bindChecked(SettingsCore::bind(inp.tpNatural, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Scroll speed"))
+          .range(0.2, 2.0)
+          .step(0.1)
+          .decimals(1)
+          .unitSuffix(QStringLiteral("×"))
+          .sliderWidth(182.0)
+          .bindValue(SettingsCore::bindDebounced(inp.tpScroll, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Disable while typing"))
+          .subtitle(QStringLiteral("Ignore accidental palm brushes while typing"))
+          .bindChecked(SettingsCore::bind(inp.tpDwt, ctx.pageScope))
+          .get());
+  g2->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Disable when external mouse connected"))
+          .bindChecked(SettingsCore::bind(inp.tpDisableOnMouse, ctx.pageScope))
+          .get());
 
   auto* g3 = makeGroup(root, QStringLiteral("Multi-Touch Gestures"));
-  addSwitchRow(g3, QStringLiteral("Swipe between workspaces"), {},
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpGestureSpaces"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpGestureSpaces"), on); });
-  addSwitchRow(g3, QStringLiteral("Mission Control overview"), {},
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpGestureMissionControl"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpGestureMissionControl"), on); });
-  addSwitchRow(g3, QStringLiteral("App switcher gesture"), {},
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpGestureSwitcher"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpGestureSwitcher"), on); });
-  addSwitchRow(g3, QStringLiteral("Show desktop pinch"), {},
-               be->getBool(QStringLiteral("input"), QStringLiteral("tpGestureShowDesktop"), true),
-               [be](bool on) { be->set(QStringLiteral("input"), QStringLiteral("tpGestureShowDesktop"), on); });
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Swipe between workspaces"))
+          .bindChecked(SettingsCore::bind(inp.tpGestureSpaces, ctx.pageScope))
+          .get());
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Mission Control overview"))
+          .bindChecked(SettingsCore::bind(inp.tpGestureMissionControl, ctx.pageScope))
+          .get());
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("App switcher gesture"))
+          .bindChecked(SettingsCore::bind(inp.tpGestureSwitcher, ctx.pageScope))
+          .get());
+  g3->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show desktop pinch"))
+          .bindChecked(SettingsCore::bind(inp.tpGestureShowDesktop, ctx.pageScope))
+          .get());
 }
 
 // Printers & Scanners Page
 void buildPrintersPage(FlexItem* root, PageContext& ctx) {
   auto* pr = ctx.backend->printers();
+  auto& sys = ctx.backend->settings().system();
 
   auto* g1 = makeGroup(root, QStringLiteral("Printers"));
   addLoadingRow(g1, QStringLiteral("Checking CUPS print queues…"));
 
   auto* g2 = makeGroup(root, QStringLiteral("Paper & Defaults"));
   const std::vector<QString> papers = {QStringLiteral("A4"), QStringLiteral("Letter"), QStringLiteral("Legal")};
-  const QString curPaper = ctx.backend->getString(QStringLiteral("system"), QStringLiteral("paperSize"), QStringLiteral("A4"));
+  const QString curPaper = sys.paperSize.get();
   int initPaperIdx = 0;
   for (int i = 0; i < static_cast<int>(papers.size()); ++i) {
     if (papers[static_cast<std::size_t>(i)].compare(curPaper, Qt::CaseInsensitive) == 0) {
@@ -325,14 +352,22 @@ void buildPrintersPage(FlexItem* root, PageContext& ctx) {
   }
   auto* paperCombo = addComboRow(g2, QStringLiteral("Default paper size"),
                                  QStringLiteral("Saved to ~/.cups/lpoptions and system settings"), papers, initPaperIdx,
-                                 [be = ctx.backend, pr, papers](int idx) {
+                                 [&sys, pr, papers](int idx) {
                                    if (idx >= 0 && idx < static_cast<int>(papers.size())) {
                                      const QString sz = papers[static_cast<std::size_t>(idx)];
-                                     be->set(QStringLiteral("system"), QStringLiteral("paperSize"), sz);
+                                     sys.paperSize.set(sz);
                                      pr->setPaperSize(sz);
                                    }
                                  },
                                  IconId::Printer);
+  sys.paperSize.observe(ctx.pageScope, [paperCombo, papers](const QString& ps) {
+    for (int i = 0; i < static_cast<int>(papers.size()); ++i) {
+      if (papers[static_cast<std::size_t>(i)].compare(ps, Qt::CaseInsensitive) == 0) {
+        paperCombo->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
 
   auto* g3 = makeGroup(root, QStringLiteral("Scanners"));
   auto scanAction = makeSpinnerAction(QStringLiteral("Scan"));
@@ -403,17 +438,17 @@ void buildPrintersPage(FlexItem* root, PageContext& ctx) {
       const bool isDef = q.value(QStringLiteral("isDefault")).toBool() || (!defPrinter.isEmpty() && name == defPrinter);
       const QString state = q.value(QStringLiteral("status"),
                                     q.value(QStringLiteral("stateText"), QStringLiteral("Idle"))).toString();
-      auto* right = new FlexItem(FlexDirection::Row);
-      right->setAlign(FlexAlign::Center);
-      right->setSpacing(Tokens::Space::Sm);
-      if (isDef) {
-        right->addChild(makeStatusPill(QStringLiteral("Default"), ColorRole::AccentSubtle, ColorRole::Accent), 0.0);
-      } else {
-        right->addChild(makeActionButton(QStringLiteral("Set Default"), ButtonVariant::Utility,
-                                         [pr, name]() { pr->setDefaultPrinter(name); },
-                                         Tokens::ControlSize::Sm),
-                        0.0);
-      }
+      auto* right = lerp::kit::ui::HStack()
+                        .align(FlexAlign::Center)
+                        .spacing(Tokens::Space::Sm)
+                        .children(
+                            lerp::kit::ui::Child(
+                                isDef ? static_cast<QQuickItem*>(makeStatusPill(QStringLiteral("Default"), ColorRole::AccentSubtle, ColorRole::Accent))
+                                      : static_cast<QQuickItem*>(makeActionButton(QStringLiteral("Set Default"), ButtonVariant::Utility,
+                                                                                  [pr, name]() { pr->setDefaultPrinter(name); },
+                                                                                  Tokens::ControlSize::Sm)),
+                                0.0))
+                        .get();
       addActionRow(g1, name, state, right, IconId::Printer);
     }
   });
