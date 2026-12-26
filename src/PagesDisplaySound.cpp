@@ -3,6 +3,9 @@
 
 #include "AudioBridge.h"
 #include "Brightness.h"
+#include "SystemTypes.hpp"
+
+#include <lerp/kit/UI.hpp>
 
 #include <QMouseEvent>
 #include <QPainter>
@@ -95,12 +98,12 @@ public:
 
     std::vector<MonitorInfo> list = m_mons;
     if (list.empty()) {
-      MonitorInfo d;
-      d.name = QStringLiteral("DP-1");
-      d.width = 2560;
-      d.height = 1440;
-      d.refreshRate = 60.0;
-      list.push_back(d);
+      MonitorInfo mon;
+      mon.name = QStringLiteral("DP-1");
+      mon.width = 2560;
+      mon.height = 1440;
+      mon.refreshRate = 60.0;
+      list.push_back(mon);
     }
 
     constexpr qreal kMonH = 76.0;
@@ -205,14 +208,15 @@ private:
 
 void addDisplayPreviewBanner(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
-  auto* previewBanner = new Banner();
-  previewBanner->setIcon(IconId::Monitor);
-  previewBanner->setTone(MessageTone::Warning);
-  previewBanner->setButtonLabel(QStringLiteral("Keep Changes"));
-  previewBanner->setDismissible(true);
-  previewBanner->setRevealed(false);
-  previewBanner->setOnButtonClicked([be]() { be->confirmDisplayPreview(); });
-  previewBanner->setOnDismissed([be]() { be->cancelDisplayPreview(); });
+  auto* previewBanner = lerp::kit::ui::Banner()
+                            .icon(IconId::Monitor)
+                            .tone(MessageTone::Warning)
+                            .buttonLabel(QStringLiteral("Keep Changes"))
+                            .dismissible(true)
+                            .revealed(false)
+                            .onButtonClicked([be]() { be->confirmDisplayPreview(); })
+                            .onDismissed([be]() { be->cancelDisplayPreview(); })
+                            .get();
   root->addChild(previewBanner, 0.0);
 
   QObject::connect(be, &SettingsBackend::displayPreviewChanged, ctx.pageScope,
@@ -245,31 +249,29 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   addDisplayPreviewBanner(root, ctx);
 
   // Display topology card (native Card with Radius::Card = 14dp)
-  auto* topoBody = new FlexItem(FlexDirection::Column);
-  topoBody->setSpacing(Tokens::Space::Sm);
   auto* stage = new MonitorTopologyCanvas();
-  topoBody->addChild(stage, 0.0);
-
-  topoBody->addChild(new Divider(false), 0.0);
-
-  auto* footer = new FlexItem(FlexDirection::Row);
-  footer->setPadding(Tokens::Space::Xs, Tokens::Space::None);
-  footer->setAlign(FlexAlign::Center);
-
-  auto* footTitle = new Label();
-  footTitle->setText(QStringLiteral("Primary Display"));
-  footTitle->setFontSize(Tokens::Type::BodySm);
-  footTitle->setFontWeight(QFont::Medium);
-  footTitle->setColorRole(ColorRole::Text);
-  footer->addChild(footTitle, 1.0);
-
-  auto* footSpec = new Label();
-  footSpec->setText(QStringLiteral(""));
-  footSpec->setFontSize(Tokens::Type::Label);
-  footSpec->setColorRole(ColorRole::TextMuted);
-  footSpec->setTextAlign(TextAlign::End);
-  footer->addChild(footSpec, 0.0);
-  topoBody->addChild(footer, 0.0);
+  Label* footTitle = nullptr;
+  Label* footSpec = nullptr;
+  auto* topoBody = lerp::kit::ui::VStack()
+                       .spacing(Tokens::Space::Sm)
+                       .children(
+                           lerp::kit::ui::Child(stage, 0.0),
+                           lerp::kit::ui::Divider(false),
+                           lerp::kit::ui::HStack()
+                               .padding(Tokens::Space::Xs, Tokens::Space::None)
+                               .align(FlexAlign::Center)
+                               .children(
+                                   lerp::kit::ui::Text(QStringLiteral("Primary Display"))
+                                       .font(Tokens::Type::BodySm, QFont::Medium)
+                                       .color(ColorRole::Text)
+                                       .ref(footTitle)
+                                       .grow(1.0),
+                                   lerp::kit::ui::Text(QStringLiteral(""))
+                                       .fontSize(Tokens::Type::Label)
+                                       .color(ColorRole::TextMuted)
+                                       .align(TextAlign::End)
+                                       .ref(footSpec)))
+                       .get();
   makeContentCard(root, topoBody);
 
   // Configuration Group
@@ -371,27 +373,31 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
             });
 
   // Night Light Group
+  auto& sys = be->settings().system();
   auto* nightGroup = makeGroup(root, QStringLiteral("Night Light"));
-  const bool nightOn = be->getBool(QStringLiteral("system"), QStringLiteral("nightOn"), false);
+  const bool nightOn = sys.nightOn.get();
 
   auto tempHandle = std::make_shared<SliderHandle>();
-  addSwitchRow(nightGroup, QStringLiteral("Night light"),
-               QStringLiteral("Shift display colors warmer in the evening"),
-               nightOn,
-               [be, tempHandle](bool on) {
-                 be->set(QStringLiteral("system"), QStringLiteral("nightOn"), on);
-                 tempHandle->setEnabled(on);
-               },
-               IconId::Moon);
-  const int curTemp = std::clamp(be->getInt(QStringLiteral("system"), QStringLiteral("nightTemp"), 4000), 2500, 6000);
+  nightGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Night light"))
+          .subtitle(QStringLiteral("Shift display colors warmer in the evening"))
+          .icon(IconId::Moon, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(sys.nightOn, ctx.pageScope))
+          .get());
+  auto nightTempBind = SettingsCore::bindDoubleDebounced(sys.nightTemp, ctx.pageScope);
+  const int curTemp = std::clamp(static_cast<int>(std::lround(nightTempBind.peek())), 2500, 6000);
   *tempHandle = addFormattedSliderRow(
       nightGroup, QStringLiteral("Color temperature"), {},
       2500, 6000, 100, curTemp,
       [](double v) { return QStringLiteral("%1 K").arg(static_cast<int>(std::lround(v / 100.0)) * 100); },
-      [be](double v) {
-        be->set(QStringLiteral("system"), QStringLiteral("nightTemp"), static_cast<int>(std::lround(v / 100.0)) * 100);
+      [nightTempBind](double v) {
+        nightTempBind.set(static_cast<double>(static_cast<int>(std::lround(v / 100.0)) * 100));
       },
       QStringLiteral("Warm"), QStringLiteral("Neutral"), nightOn);
+  sys.nightOn.observe(ctx.pageScope, [tempHandle](bool on) { tempHandle->setEnabled(on); });
+  nightTempBind.observe(ctx.pageScope, [tempHandle](const double& temp) {
+    tempHandle->setValue(std::clamp(temp, 2500.0, 6000.0));
+  }, false);
 
   auto syncSelectedMonitor = [be, selectedIdx, footTitle, footSpec, resCombo, resTargets, hzCombo, hzTargets, scaleCombo, scaleTargets]() {
     const auto& mons = be->monitors();
@@ -617,24 +623,28 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
       [be](double v) { be->setInputVolumePercent(static_cast<int>(std::lround(v))); });
 
   auto* fxGroup = makeGroup(root, QStringLiteral("Sound Effects"));
-  addSwitchRow(fxGroup, QStringLiteral("Play interface sound effects"),
-               QStringLiteral("Subtle feedback for notifications, alerts, and system events"),
-               be->getBool(QStringLiteral("system"), QStringLiteral("uiSounds"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("uiSounds"), on); },
-               IconId::Volume);
+  fxGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Play interface sound effects"))
+          .subtitle(QStringLiteral("Subtle feedback for notifications, alerts, and system events"))
+          .icon(IconId::Volume, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(be->settings().system().uiSounds, ctx.pageScope))
+          .get());
 
-  auto applyAudioSnap = [be, outCombo, inCombo, outVolRow, muteBtn, mutedPtr, inVol, sinkNames, srcNames]() {
-    const auto& snap = be->audioSnapshot();
+  auto applyAudioSnap = [outCombo, inCombo, outVolRow, muteBtn, mutedPtr, inVol, balSlider, sinkNames, srcNames](
+                            const lerp::core::AudioStateInfo& snap) {
+    if (!snap.available) return;
     std::vector<QString> sLabels;
     sinkNames->clear();
     int selSink = 0;
-    for (int i = 0; i < static_cast<int>(snap.sinks.size()); ++i) {
-      const auto& s = snap.sinks[static_cast<std::size_t>(i)];
+    bool foundSink = false;
+    for (int i = 0; i < static_cast<int>(snap.outputs.size()); ++i) {
+      const auto& s = snap.outputs[i];
       sLabels.push_back(s.description);
       sinkNames->push_back(s.name);
-      if (s.isDefault) {
+      if (s.isDefault || (!foundSink && !snap.sinkName.isEmpty() && s.name == snap.sinkName)) {
         selSink = i;
-        outVolRow->setValue(std::clamp(s.volumePercent, 0, 100));
+        foundSink = true;
+        outVolRow->setValue(std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, 100));
         *mutedPtr = s.muted;
         muteBtn->setIcon(s.muted ? IconId::VolumeMute : IconId::Volume);
       }
@@ -650,13 +660,15 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
     std::vector<QString> inLabels;
     srcNames->clear();
     int selSrc = 0;
-    for (int i = 0; i < static_cast<int>(snap.sources.size()); ++i) {
-      const auto& s = snap.sources[static_cast<std::size_t>(i)];
+    bool foundSrc = false;
+    for (int i = 0; i < static_cast<int>(snap.inputs.size()); ++i) {
+      const auto& s = snap.inputs[i];
       inLabels.push_back(s.description);
       srcNames->push_back(s.name);
-      if (s.isDefault) {
+      if (s.isDefault || (!foundSrc && !snap.sourceName.isEmpty() && s.name == snap.sourceName)) {
         selSrc = i;
-        inVol->setValue(std::clamp(s.volumePercent, 0, 100));
+        foundSrc = true;
+        inVol->setValue(std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, 100));
       }
     }
     if (!inLabels.empty()) {
@@ -666,42 +678,40 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
       inCombo->setOptions({QStringLiteral("Default Microphone")});
       inCombo->setSelectedIndex(0);
     }
+
+    balSlider.setValue(std::clamp(snap.balance, -1.0, 1.0));
   };
 
-  QObject::connect(be, &SettingsBackend::audioDevicesReady, ctx.pageScope, applyAudioSnap);
-  QObject::connect(audio, &AudioBridge::soundInfoReady, ctx.pageScope,
-                   [balSlider](const QVariantMap& info) {
-                     if (info.contains(QStringLiteral("balance"))) {
-                       balSlider.setValue(std::clamp(info.value(QStringLiteral("balance")).toDouble(), -1.0, 1.0));
-                     }
-                   });
-  if (!be->audioSnapshot().sinks.empty() || !be->audioSnapshot().sources.empty()) applyAudioSnap();
-  be->refreshAudioDevices();
+  QObject::connect(audio, &AudioBridge::soundStateReady, ctx.pageScope, applyAudioSnap);
   audio->refreshSoundInfo();
 }
 
 // Notifications Page
 void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& s = ctx.backend->settings();
   auto* g1 = makeGroup(root, QStringLiteral("Alerts & Banners"));
-  addSwitchRow(g1, QStringLiteral("Enable notifications"),
-               QStringLiteral("Show desktop banners and collect alerts in Notification Center"),
-               be->getBool(QStringLiteral("notifications"), QStringLiteral("notificationsEnabled"), true),
-               [be](bool on) { be->set(QStringLiteral("notifications"), QStringLiteral("notificationsEnabled"), on); },
-               IconId::Bell);
-  addSwitchRow(g1, QStringLiteral("Do Not Disturb"),
-               QStringLiteral("Silence incoming banners and alerts while keeping history"),
-               be->getBool(QStringLiteral("notifications"), QStringLiteral("notifDnd"), false),
-               [be](bool on) { be->set(QStringLiteral("notifications"), QStringLiteral("notifDnd"), on); },
-               IconId::BellOff);
-  addSwitchRow(g1, QStringLiteral("Notification sounds"),
-               QStringLiteral("Play sound effects when alerts arrive"),
-               be->getBool(QStringLiteral("system"), QStringLiteral("uiSounds"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("uiSounds"), on); });
-  addSwitchRow(g1, QStringLiteral("Screenshot preview banner"),
-               QStringLiteral("Show a preview banner after taking a screenshot"),
-               be->getBool(QStringLiteral("system"), QStringLiteral("screenshotNotify"), true),
-               [be](bool on) { be->set(QStringLiteral("system"), QStringLiteral("screenshotNotify"), on); });
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Enable notifications"))
+          .subtitle(QStringLiteral("Show desktop banners and collect alerts in Notification Center"))
+          .icon(IconId::Bell, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(s.notifications().notificationsEnabled, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Do Not Disturb"))
+          .subtitle(QStringLiteral("Silence incoming banners and alerts while keeping history"))
+          .icon(IconId::BellOff, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(s.notifications().notifDnd, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Notification sounds"))
+          .subtitle(QStringLiteral("Play sound effects when alerts arrive"))
+          .bindChecked(SettingsCore::bind(s.system().uiSounds, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Screenshot preview banner"))
+          .subtitle(QStringLiteral("Show a preview banner after taking a screenshot"))
+          .bindChecked(SettingsCore::bind(s.system().screenshotNotify, ctx.pageScope))
+          .get());
 
   auto* g2 = makeGroup(root, QStringLiteral("Preview"));
   addActionRow(g2, QStringLiteral("Send test notification"),
@@ -718,18 +728,20 @@ void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
 
 // Focus Page
 void buildFocusPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
+  auto& s = ctx.backend->settings();
   auto* g1 = makeGroup(root, QStringLiteral("Focus & Attention"));
-  addSwitchRow(g1, QStringLiteral("Do Not Disturb"),
-               QStringLiteral("Pause notification popups and sounds across the desktop"),
-               be->getBool(QStringLiteral("notifications"), QStringLiteral("notifDnd"), false),
-               [be](bool on) { be->set(QStringLiteral("notifications"), QStringLiteral("notifDnd"), on); },
-               IconId::Moon);
-  addSwitchRow(g1, QStringLiteral("Keep Awake (Caffeine)"),
-               QStringLiteral("Prevent automatic screen dimming, locking, and system sleep"),
-               be->getBool(QStringLiteral("power"), QStringLiteral("keepAwake"), false),
-               [be](bool on) { be->set(QStringLiteral("power"), QStringLiteral("keepAwake"), on); },
-               IconId::Zap);
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Do Not Disturb"))
+          .subtitle(QStringLiteral("Pause notification popups and sounds across the desktop"))
+          .icon(IconId::Moon, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(s.notifications().notifDnd, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Keep Awake (Caffeine)"))
+          .subtitle(QStringLiteral("Prevent automatic screen dimming, locking, and system sleep"))
+          .icon(IconId::Zap, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(s.power().keepAwake, ctx.pageScope))
+          .get());
 }
 
 } // namespace lerp::settings
