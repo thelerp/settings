@@ -18,6 +18,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalSocket>
 #include <QPointer>
 #include <QProcess>
 #include <QStandardPaths>
@@ -75,7 +76,89 @@ QString readIniKey(const QString& path, const QString& section, const QString& k
   return {};
 }
 
+QString quoteShellArg(const QString& arg) {
+  const bool needs = arg.isEmpty() || std::any_of(arg.cbegin(), arg.cend(), [](QChar c) {
+    return c.isSpace() || c == QLatin1Char('"') || c == QLatin1Char('\'') || c == QLatin1Char('\\');
+  });
+  if (!needs) return arg;
+  QString out(QLatin1Char('"'));
+  for (const QChar c : arg) {
+    if (c == QLatin1Char('"') || c == QLatin1Char('\\')) out.append(QLatin1Char('\\'));
+    out.append(c);
+  }
+  return out + QLatin1Char('"');
+}
+
 } // namespace
+
+// lerp-shell IPC helpers
+QString SettingsBackend::shellSocketPath() {
+  if (const QString p = qEnvironmentVariable("LERP_SHELL_SOCKET").trimmed(); !p.isEmpty()) return p;
+  const QString rt = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
+  return rt.isEmpty() ? QStringLiteral("/tmp/lerp-shell.sock") : rt + QStringLiteral("/lerp-shell.sock");
+}
+
+void SettingsBackend::shellIpcAsync(
+    QObject* scope, const QStringList& args,
+    std::function<void(ShellIpcStatus status, const QString& data)> cb) {
+  auto* sock = new QLocalSocket(scope);
+  auto* timer = new QTimer(sock);
+  timer->setSingleShot(true);
+  timer->setInterval(2500);
+  auto buf = std::make_shared<QByteArray>();
+  auto done = std::make_shared<bool>(false);
+  auto connected = std::make_shared<bool>(false);
+  auto wrote = std::make_shared<bool>(false);
+
+  QStringList quoted;
+  quoted.reserve(args.size());
+  for (const QString& a : args) quoted.push_back(quoteShellArg(a));
+  const QByteArray wire = quoted.join(QLatin1Char(' ')).toUtf8() + '\n';
+
+  auto finish = [sock, timer, done, cb = std::move(cb)](ShellIpcStatus st, const QString& data) mutable {
+    if (*done) return;
+    *done = true;
+    timer->stop();
+    sock->abort();
+    sock->deleteLater();
+    if (cb) cb(st, data);
+  };
+  auto tryParse = [buf, finish](bool eof) mutable {
+    const qsizetype nl = buf->indexOf('\n');
+    if (nl < 0 && (!eof || buf->isEmpty())) return false;
+    const QString line = QString::fromUtf8(nl >= 0 ? buf->left(nl) : *buf).trimmed();
+    if (line == QLatin1String("OK")) finish(ShellIpcStatus::Ok, {});
+    else if (line.startsWith(QLatin1String("OK "))) finish(ShellIpcStatus::Ok, line.sliced(3));
+    else if (line.startsWith(QLatin1String("ERR "))) finish(ShellIpcStatus::Rejected, line.sliced(4));
+    else finish(ShellIpcStatus::Ambiguous, QStringLiteral("malformed shell reply"));
+    return true;
+  };
+
+  QObject::connect(timer, &QTimer::timeout, sock, [connected, wrote, finish]() mutable {
+    const ShellIpcStatus st = (*connected || *wrote) ? ShellIpcStatus::Ambiguous : ShellIpcStatus::Unavailable;
+    finish(st, QStringLiteral("shell IPC timed out"));
+  });
+  QObject::connect(sock, &QLocalSocket::connected, sock, [sock, wire, connected, wrote]() {
+    *connected = true;
+    if (sock->write(wire) > 0) *wrote = true;
+  });
+  QObject::connect(sock, &QLocalSocket::readyRead, sock, [sock, buf, tryParse]() mutable {
+    buf->append(sock->readAll());
+    tryParse(false);
+  });
+  auto onEnd = [sock, buf, connected, wrote, tryParse, finish]() mutable {
+    buf->append(sock->readAll());
+    if (!tryParse(true)) {
+      const ShellIpcStatus st = (*connected || *wrote) ? ShellIpcStatus::Ambiguous : ShellIpcStatus::Unavailable;
+      finish(st, sock->errorString());
+    }
+  };
+  QObject::connect(sock, &QLocalSocket::disconnected, sock, onEnd);
+  QObject::connect(sock, &QLocalSocket::errorOccurred, sock,
+                   [onEnd](QLocalSocket::LocalSocketError) mutable { onEnd(); });
+  timer->start();
+  sock->connectToServer(shellSocketPath());
+}
 
 // Native BlueZ D-Bus Adapter & Devices
 void SettingsBackend::refreshBluetooth() {
@@ -113,11 +196,13 @@ void SettingsBackend::refreshBluetooth() {
             next.powered = props.value(QStringLiteral("Powered")).toBool();
             next.discovering = props.value(QStringLiteral("Discovering")).toBool();
           } else if (iface == QLatin1String("org.bluez.Device1")) {
-            BluetoothDeviceInfo d;
-            d.objectPath = objPath.path();
-            d.address = props.value(QStringLiteral("Address")).toString();
+            lerp::core::BluetoothDeviceInfo d;
+            d.available = true;
+            d.found = true;
+            d.path = objPath.path();
+            d.mac = props.value(QStringLiteral("Address")).toString();
             d.name = props.value(QStringLiteral("Alias"), props.value(QStringLiteral("Name"))).toString();
-            if (d.name.isEmpty()) d.name = d.address;
+            if (d.name.isEmpty()) d.name = d.mac;
             d.icon = props.value(QStringLiteral("Icon")).toString();
             d.paired = props.value(QStringLiteral("Paired")).toBool();
             d.connected = props.value(QStringLiteral("Connected")).toBool();
@@ -133,12 +218,12 @@ void SettingsBackend::refreshBluetooth() {
       arg.endMap();
 
       for (auto& d : next.devices) {
-        if (auto it = batteryByPath.find(d.objectPath.toStdString()); it != batteryByPath.end()) {
-          d.batteryPercent = it->second;
+        if (auto it = batteryByPath.find(d.path.toStdString()); it != batteryByPath.end()) {
+          d.battery = it->second;
         }
       }
       std::sort(next.devices.begin(), next.devices.end(),
-                [](const BluetoothDeviceInfo& a, const BluetoothDeviceInfo& b) {
+                [](const lerp::core::BluetoothDeviceInfo& a, const lerp::core::BluetoothDeviceInfo& b) {
                   if (a.connected != b.connected) return a.connected;
                   if (a.paired != b.paired) return a.paired;
                   return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
@@ -224,68 +309,6 @@ void SettingsBackend::removeBluetoothDevice(const QString& objPath) {
 }
 
 // PipeWire / WirePlumber Audio Helpers
-void SettingsBackend::refreshAudioDevices() {
-  if (m_audioRefreshing) return;
-  m_audioRefreshing = true;
-  auto disp = m_disp;
-  std::thread([disp]() {
-    auto runCap = [](const QString& prog, const QStringList& args) -> QByteArray {
-      QProcess p;
-      p.start(prog, args);
-      if (!p.waitForStarted(1000)) return {};
-      if (!p.waitForFinished(2500)) {
-        p.kill();
-        p.waitForFinished(300);
-        return {};
-      }
-      return p.exitCode() == 0 ? p.readAllStandardOutput() : QByteArray{};
-    };
-
-    const QString defSink = QString::fromUtf8(runCap(QStringLiteral("pactl"), {QStringLiteral("get-default-sink")})).trimmed();
-    const QString defSrc = QString::fromUtf8(runCap(QStringLiteral("pactl"), {QStringLiteral("get-default-source")})).trimmed();
-
-    auto parseNodes = [](const QByteArray& raw, const QString& defName, bool skipMonitors) {
-      std::vector<AudioDeviceInfo> out;
-      const QJsonDocument doc = QJsonDocument::fromJson(raw);
-      if (!doc.isArray()) return out;
-      for (const QJsonValue& v : doc.array()) {
-        const QJsonObject o = v.toObject();
-        const QString name = o.value(QStringLiteral("name")).toString();
-        if (name.isEmpty()) continue;
-        if (skipMonitors && name.endsWith(QLatin1String(".monitor"))) continue;
-        AudioDeviceInfo d;
-        d.name = name;
-        d.description = o.value(QStringLiteral("description")).toString(name);
-        d.muted = o.value(QStringLiteral("mute")).toBool(false);
-        d.isDefault = (!defName.isEmpty() && name == defName);
-        const QJsonObject volObj = o.value(QStringLiteral("volume")).toObject();
-        if (!volObj.isEmpty()) {
-          const QJsonObject firstCh = volObj.begin().value().toObject();
-          QString pctStr = firstCh.value(QStringLiteral("value_percent")).toString();
-          pctStr.remove(QLatin1Char('%'));
-          bool ok = false;
-          const int pv = pctStr.trimmed().toInt(&ok);
-          if (ok) d.volumePercent = std::clamp(pv, 0, 150);
-        }
-        out.push_back(std::move(d));
-      }
-      return out;
-    };
-
-    AudioSnapshot snap;
-    snap.sinks = parseNodes(runCap(QStringLiteral("pactl"), {QStringLiteral("-f"), QStringLiteral("json"), QStringLiteral("list"), QStringLiteral("sinks")}), defSink, false);
-    snap.sources = parseNodes(runCap(QStringLiteral("pactl"), {QStringLiteral("-f"), QStringLiteral("json"), QStringLiteral("list"), QStringLiteral("sources")}), defSrc, true);
-
-    lerp::kit::UiDispatcher<SettingsBackend>::post(disp, [disp, snap = std::move(snap)]() mutable {
-      SettingsBackend* self = disp->owner.data();
-      if (!self) return;
-      self->m_audioRefreshing = false;
-      self->m_audioSnap = std::move(snap);
-      emit self->audioDevicesReady();
-    });
-  }).detach();
-}
-
 void SettingsBackend::setOutputVolumePercent(int pct) {
   m_pendingOutVol = std::clamp(pct, 0, 150);
   if (!m_outVolTimer) {
@@ -385,7 +408,7 @@ void SettingsBackend::setA11yZoomAsync(double zoom) {
 
 // Wallpapers & Sandboxed Thumbnail Decoding
 void SettingsBackend::scanWallpapersAsync() {
-  const QString customDir = getString(QStringLiteral("bar"), QStringLiteral("wallpaperDir"));
+  const QString customDir = settings().bar().wallpaperDir.get();
   const QString home = QDir::homePath();
   QStringList dirs;
   if (!customDir.isEmpty()) dirs << customDir;
@@ -452,7 +475,7 @@ void SettingsBackend::requestWallpaperThumb(const QString& path, int maxDim, boo
 
 void SettingsBackend::applyWallpaper(const QString& path) {
   if (path.isEmpty() || !QFileInfo::exists(path)) return;
-  set(QStringLiteral("bar"), QStringLiteral("wallpaperPath"), path);
+  settings().bar().wallpaperPath.set(path);
   m_pendingWallpaper = path;
   pumpWallpaperApply();
 }
@@ -462,125 +485,119 @@ void SettingsBackend::pumpWallpaperApply() {
   const QString path = std::exchange(m_pendingWallpaper, QString{});
   m_applyingWallpaper = true;
 
-  bool shellActive = false;
-  if (auto* iface = QDBusConnection::sessionBus().interface()) {
-    shellActive = iface->isServiceRegistered(QStringLiteral("org.lerp.Settings"));
-  }
-  const QString setwallScript =
-      QDir::homePath() + QStringLiteral("/.config/hypr-lerp/scripts/lerp-setwall.sh");
-
+  // 1. Primary: native lerp-shell IPC (updates awww/mpvpaper, light/dark pair state,
+  //    restorePath, BarGlass, Dock & Overview in sync).
   auto disp = m_disp;
-  std::thread([disp, path, shellActive, setwallScript]() {
-    auto runOk = [](const QString& prog, const QStringList& args, int timeoutMs) -> bool {
-      QProcess p;
-      p.start(prog, args);
-      if (!p.waitForStarted(1500)) return false;
-      if (!p.waitForFinished(timeoutMs)) {
-        p.kill();
-        p.waitForFinished(300);
-        return false;
-      }
-      return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
-    };
+  shellIpcAsync(
+      this, {QStringLiteral("wallpaper"), QStringLiteral("set"), path},
+      [disp, path](ShellIpcStatus status, const QString& reply) {
+        SettingsBackend* self = disp->owner.data();
+        if (!self) return;
+        if (status == ShellIpcStatus::Ok) {
+          self->m_applyingWallpaper = false;
+          emit self->toastMessage(QStringLiteral("Wallpaper updated"));
+          if (!self->m_pendingWallpaper.isEmpty()) self->pumpWallpaperApply();
+          return;
+        }
+        if (status == ShellIpcStatus::Rejected || status == ShellIpcStatus::Ambiguous) {
+          self->m_applyingWallpaper = false;
+          const QString msg = (status == ShellIpcStatus::Ambiguous)
+              ? QStringLiteral("Wallpaper IPC reply interrupted")
+              : (reply.isEmpty() ? QStringLiteral("Could not apply wallpaper") : reply);
+          emit self->toastMessage(msg);
+          if (!self->m_pendingWallpaper.isEmpty()) self->pumpWallpaperApply();
+          return;
+        }
 
-    bool applied = false;
-    bool viaShell = false;
+        // Shell socket genuinely unavailable: run standalone fallbacks off the GUI thread.
+        const QString setwallScript =
+            QDir::homePath() + QStringLiteral("/.config/hypr-lerp/scripts/lerp-setwall.sh");
+        std::thread([disp, path, setwallScript]() {
+          auto runOk = [](const QString& prog, const QStringList& args, int timeoutMs) -> bool {
+            QProcess p;
+            p.start(prog, args);
+            if (!p.waitForStarted(1500)) return false;
+            if (!p.waitForFinished(timeoutMs)) {
+              p.kill();
+              p.waitForFinished(300);
+              return false;
+            }
+            return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+          };
 
-    // 1. Primary: Lerp desktop shell WallpaperService IPC (updates awww/mpvpaper,
-    //    light/dark pair state, restorePath, BarGlass, Dock & Overview in sync).
-    const QString qsExe = QStandardPaths::findExecutable(QStringLiteral("qs"));
-    if (shellActive && !qsExe.isEmpty()) {
-      if (runOk(qsExe,
-                {QStringLiteral("-c"), QStringLiteral("Lerp"), QStringLiteral("ipc"),
-                 QStringLiteral("call"), QStringLiteral("wallpapers"), QStringLiteral("set"),
-                 path},
-                4000)) {
-        applied = true;
-        viaShell = true;
-      }
-    }
+          bool applied = false;
 
-    // 2. Standalone fallback: Lerp setwall helper script.
-    if (!applied && QFileInfo(setwallScript).isExecutable()) {
-      applied = runOk(setwallScript, {path}, 8000);
-    }
+          // 2. Standalone fallback: Lerp setwall helper script.
+          if (QFileInfo(setwallScript).isExecutable()) {
+            applied = runOk(setwallScript, {path}, 8000);
+          }
 
-    // 3. Direct daemon fallbacks: awww -> swww -> hyprpaper.
-    if (!applied) {
-      const QString awwwExe = QStandardPaths::findExecutable(QStringLiteral("awww"));
-      if (!awwwExe.isEmpty()) {
-        if (!runOk(awwwExe, {QStringLiteral("query")}, 1500)) {
-          const QString daemonExe = QStandardPaths::findExecutable(QStringLiteral("awww-daemon"));
-          if (!daemonExe.isEmpty()) {
-            QProcess::startDetached(daemonExe, {});
-            for (int i = 0; i < 12; ++i) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(200));
-              if (runOk(awwwExe, {QStringLiteral("query")}, 1000)) break;
+          // 3. Direct daemon fallbacks: awww -> swww -> hyprpaper.
+          if (!applied) {
+            const QString awwwExe = QStandardPaths::findExecutable(QStringLiteral("awww"));
+            if (!awwwExe.isEmpty()) {
+              if (!runOk(awwwExe, {QStringLiteral("query")}, 1500)) {
+                const QString daemonExe = QStandardPaths::findExecutable(QStringLiteral("awww-daemon"));
+                if (!daemonExe.isEmpty()) {
+                  QProcess::startDetached(daemonExe, {});
+                  for (int i = 0; i < 12; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    if (runOk(awwwExe, {QStringLiteral("query")}, 1000)) break;
+                  }
+                }
+              }
+              applied = runOk(awwwExe,
+                              {QStringLiteral("img"), path, QStringLiteral("--transition-type"),
+                               QStringLiteral("fade"), QStringLiteral("--transition-duration"),
+                               QStringLiteral("0.7")},
+                              6000);
             }
           }
-        }
-        applied = runOk(awwwExe,
-                        {QStringLiteral("img"), path, QStringLiteral("--transition-type"),
-                         QStringLiteral("fade"), QStringLiteral("--transition-duration"),
-                         QStringLiteral("0.7")},
-                        6000);
-      }
-    }
-    if (!applied) {
-      const QString swwwExe = QStandardPaths::findExecutable(QStringLiteral("swww"));
-      if (!swwwExe.isEmpty()) {
-        applied = runOk(swwwExe,
-                        {QStringLiteral("img"), path, QStringLiteral("--transition-type"),
-                         QStringLiteral("fade"), QStringLiteral("--transition-duration"),
-                         QStringLiteral("0.7")},
-                        6000);
-      }
-    }
-    if (!applied) {
-      const QString hyprctlExe = QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
-      if (!hyprctlExe.isEmpty()) {
-        runOk(hyprctlExe, {QStringLiteral("hyprpaper"), QStringLiteral("preload"), path}, 3000);
-        applied = runOk(hyprctlExe,
-                        {QStringLiteral("hyprpaper"), QStringLiteral("wallpaper"),
-                         QStringLiteral(",") + path},
-                        3000);
-      }
-    }
+          if (!applied) {
+            const QString swwwExe = QStandardPaths::findExecutable(QStringLiteral("swww"));
+            if (!swwwExe.isEmpty()) {
+              applied = runOk(swwwExe,
+                              {QStringLiteral("img"), path, QStringLiteral("--transition-type"),
+                               QStringLiteral("fade"), QStringLiteral("--transition-duration"),
+                               QStringLiteral("0.7")},
+                              6000);
+            }
+          }
+          if (!applied) {
+            const QString hyprctlExe = QStandardPaths::findExecutable(QStringLiteral("hyprctl"));
+            if (!hyprctlExe.isEmpty()) {
+              runOk(hyprctlExe, {QStringLiteral("hyprpaper"), QStringLiteral("preload"), path}, 3000);
+              applied = runOk(hyprctlExe,
+                              {QStringLiteral("hyprpaper"), QStringLiteral("wallpaper"),
+                               QStringLiteral(",") + path},
+                              3000);
+            }
+          }
 
-    lerp::kit::UiDispatcher<SettingsBackend>::post(disp, [disp, path, applied, viaShell]() {
-      SettingsBackend* self = disp->owner.data();
-      if (!self) return;
-      self->m_applyingWallpaper = false;
-      if (applied) {
-        bool saved = true;
-        if (!viaShell) {
-          // Separate persistent config (`bar.wallpaperPath`) and ephemeral state (`wpRestorePath`).
-          const bool cfgOk = self->set(QStringLiteral("bar"), QStringLiteral("wallpaperPath"), path);
-          const bool stateOk = self->patchState(QJsonObject{{QStringLiteral("wpRestorePath"), path}});
-          saved = cfgOk && stateOk;
-        }
-        if (saved)
-          emit self->toastMessage(QStringLiteral("Wallpaper updated"));
-      } else {
-        emit self->toastMessage(QStringLiteral("Could not apply wallpaper"));
-      }
-      if (!self->m_pendingWallpaper.isEmpty()) {
-        self->pumpWallpaperApply();
-      }
-    });
-  }).detach();
+          lerp::kit::UiDispatcher<SettingsBackend>::post(disp, [disp, path, applied]() {
+            SettingsBackend* inner = disp->owner.data();
+            if (!inner) return;
+            inner->m_applyingWallpaper = false;
+            if (applied) {
+              const bool cfgOk = inner->settings().bar().wallpaperPath.set(path);
+              const bool stateOk = inner->patchState(QJsonObject{{QStringLiteral("wpRestorePath"), path}});
+              if (cfgOk && stateOk)
+                emit inner->toastMessage(QStringLiteral("Wallpaper updated"));
+            } else {
+              emit inner->toastMessage(QStringLiteral("Could not apply wallpaper"));
+            }
+            if (!inner->m_pendingWallpaper.isEmpty()) {
+              inner->pumpWallpaperApply();
+            }
+          });
+        }).detach();
+      });
 }
 
 void SettingsBackend::setWallpaperAppearance(const QString& mode) {
   if (mode.isEmpty()) return;
-  set(QStringLiteral("bar"), QStringLiteral("wallpaperAppearance"), mode);
-  const QString qsExe = QStandardPaths::findExecutable(QStringLiteral("qs"));
-  if (!qsExe.isEmpty()) {
-    QProcess::startDetached(qsExe, {QStringLiteral("-c"), QStringLiteral("Lerp"),
-                                    QStringLiteral("ipc"), QStringLiteral("call"),
-                                    QStringLiteral("wallpapers"), QStringLiteral("appearance"),
-                                    mode});
-  }
+  settings().bar().wallpaperAppearance.set(mode);
+  shellIpcAsync(this, {QStringLiteral("wallpaper"), QStringLiteral("appearance"), mode}, {});
 }
 
 void SettingsBackend::queryActiveDesktopWallpaperAsync() {
@@ -774,25 +791,25 @@ QStringList SettingsBackend::installedCursorThemes() const {
 }
 
 QString SettingsBackend::currentSansFont() {
-  QString f = getString(QStringLiteral("appearance"), QStringLiteral("fontFamily")).trimmed();
+  QString f = settings().appearance().fontFamily.get().trimmed();
   if (f.isEmpty()) f = lerp::kit::Theme::instance().fontFamily();
   return f.isEmpty() ? QStringLiteral("Inter") : f;
 }
 
 QString SettingsBackend::currentSerifFont() {
-  QString f = getString(QStringLiteral("appearance"), QStringLiteral("serifFontFamily")).trimmed();
+  QString f = settings().appearance().serifFontFamily.get().trimmed();
   if (f.isEmpty()) f = lerp::kit::Theme::instance().serifFontFamily();
   return f.isEmpty() ? QStringLiteral("Noto Serif") : f;
 }
 
 QString SettingsBackend::currentMonoFont() {
-  QString f = getString(QStringLiteral("appearance"), QStringLiteral("monoFontFamily")).trimmed();
+  QString f = settings().appearance().monoFontFamily.get().trimmed();
   if (f.isEmpty()) f = lerp::kit::Theme::instance().monoFontFamily();
   return f.isEmpty() ? QStringLiteral("JetBrains Mono") : f;
 }
 
 QString SettingsBackend::currentIconTheme() {
-  QString t = getString(QStringLiteral("appearance"), QStringLiteral("iconTheme")).trimmed();
+  QString t = settings().appearance().iconTheme.get().trimmed();
   const QString home = QDir::homePath();
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-4.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-icon-theme-name"));
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-3.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-icon-theme-name"));
@@ -805,7 +822,7 @@ QString SettingsBackend::currentIconTheme() {
 }
 
 QString SettingsBackend::currentCursorTheme() {
-  QString t = getString(QStringLiteral("appearance"), QStringLiteral("cursorTheme")).trimmed();
+  QString t = settings().appearance().cursorTheme.get().trimmed();
   const QString home = QDir::homePath();
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-4.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-cursor-theme-name"));
   if (t.isEmpty()) t = readIniKey(home + QStringLiteral("/.config/gtk-3.0/settings.ini"), QStringLiteral("Settings"), QStringLiteral("gtk-cursor-theme-name"));
@@ -821,7 +838,7 @@ QString SettingsBackend::currentCursorTheme() {
 }
 
 int SettingsBackend::currentCursorSize() {
-  int sz = getInt(QStringLiteral("appearance"), QStringLiteral("cursorSize"), 0);
+  int sz = settings().appearance().cursorSize.get();
   if (sz < 16 || sz > 96) {
     const QString home = QDir::homePath();
     bool ok = false;
@@ -841,19 +858,14 @@ void SettingsBackend::applyGlobalFonts(const QString& sans, const QString& serif
   p.insert(QStringLiteral("fontFamily"), sSans);
   p.insert(QStringLiteral("serifFontFamily"), sSerif);
   p.insert(QStringLiteral("monoFontFamily"), sMono);
-  if (!patch(QStringLiteral("appearance"), p)) return;
-
-  lerp::kit::Theme::instance().setFontFamily(sSans);
-  lerp::kit::Theme::instance().setSerifFontFamily(sSerif);
-  lerp::kit::Theme::instance().setMonoFontFamily(sMono);
+  patch(QStringLiteral("appearance"), p);
 }
 
 void SettingsBackend::applyGlobalIconTheme(const QString& theme) {
   const QString t = theme.trimmed();
   if (t.isEmpty()) return;
 
-  if (!set(QStringLiteral("appearance"), QStringLiteral("iconTheme"), t)) return;
-  lerp::kit::Theme::instance().setIconTheme(t);
+  settings().appearance().iconTheme.set(t);
 }
 
 void SettingsBackend::applyGlobalCursor(const QString& theme, int size) {
