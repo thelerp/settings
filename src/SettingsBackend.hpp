@@ -1,6 +1,9 @@
 #pragma once
 
 #include "lerp/kit/Components.hpp"
+#include <lerp/core/ReactiveSettings.hpp>
+#include <lerp/core/SystemTypes.hpp>
+#include <lerp/core/TypedSettings.h>
 
 #include <QImage>
 #include <QObject>
@@ -11,8 +14,6 @@
 
 #include <functional>
 #include <memory>
-#include <string>
-#include <unordered_map>
 #include <vector>
 
 class QTimer;
@@ -39,15 +40,11 @@ class UpdatesBridge;
 
 namespace lerp::settings {
 
-struct BluetoothDeviceInfo {
-  QString objectPath;
-  QString address;
-  QString name;
-  QString icon;
-  bool paired = false;
-  bool connected = false;
-  bool trusted = false;
-  int batteryPercent = -1;
+enum class ShellIpcStatus {
+  Ok,
+  Rejected,
+  Unavailable,
+  Ambiguous,
 };
 
 struct BluetoothState {
@@ -56,7 +53,7 @@ struct BluetoothState {
   QString adapterName;
   bool powered = false;
   bool discovering = false;
-  std::vector<BluetoothDeviceInfo> devices;
+  std::vector<lerp::core::BluetoothDeviceInfo> devices;
 };
 
 struct MonitorInfo {
@@ -84,19 +81,6 @@ struct WallpaperItem {
   QString name;
 };
 
-struct AudioDeviceInfo {
-  QString name;
-  QString description;
-  int volumePercent = 50;
-  bool muted = false;
-  bool isDefault = false;
-};
-
-struct AudioSnapshot {
-  std::vector<AudioDeviceInfo> sinks;
-  std::vector<AudioDeviceInfo> sources;
-};
-
 class SettingsBackend final : public QObject {
   Q_OBJECT
 public:
@@ -108,15 +92,12 @@ public:
   int schemaVersion() const;
   QVariantList storeDiagnostics() const;
 
-  // Typed settings helpers (exclusively routed via lerp-settingsd RO D-Bus + admin socket;
-  // reads fall back to compiled defaults if the daemon is temporarily unavailable).
-  bool getBool(const QString& section, const QString& key, bool fallback = false);
-  int getInt(const QString& section, const QString& key, int fallback = 0);
-  double getDouble(const QString& section, const QString& key, double fallback = 0.0);
-  QString getString(const QString& section, const QString& key, const QString& fallback = {});
-  QStringList getStringList(const QString& section, const QString& key);
+  SettingsCore::TypedSettings& settings() noexcept { return *m_typed; }
+  const SettingsCore::TypedSettings& settings() const noexcept { return *m_typed; }
 
-  bool set(const QString& section, const QString& key, const QVariant& value);
+  // Atomic multi-key patch / domain reset / ephemeral state write routed through
+  // TypedSettings + lerp-settingsd. Individual schema keys read/write/observe directly
+  // via settings().section().key and SettingsCore::bind(...).
   bool patch(const QString& section, const QVariantMap& values);
   bool reset(const QString& section);
   bool patchState(const QJsonObject& values);
@@ -127,7 +108,7 @@ public:
   QVariantMap displayPreviewStatus() const;
   void syncGreeterAsync(std::function<void(bool ok, const QString& error)> callback);
 
-  // Lazy native settings-core bridges (zero startup D-Bus/IO overhead!)
+  // Lazy native settings-core bridges (created on first access).
   NetworkBridge* network();
   BluetoothBridge* bluetoothBridge();
   AudioBridge* audio();
@@ -144,6 +125,11 @@ public:
   UpdatesBridge* updates();
   PluginScanner* pluginScanner();
 
+  // lerp-shell IPC helpers
+  static QString shellSocketPath();
+  static void shellIpcAsync(QObject* scope, const QStringList& args,
+                            std::function<void(ShellIpcStatus status, const QString& data)> cb);
+
   // Hyprland IPC helpers
   QString hyprSocketPath() const;
   void applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform);
@@ -159,9 +145,7 @@ public:
   void removeBluetoothDevice(const QString& objPath);
   const BluetoothState& bluetoothState() const noexcept { return m_btState; }
 
-  // Audio devices & volume helpers (PipeWire/PulseAudio async, throttled & non-blocking)
-  void refreshAudioDevices();
-  const AudioSnapshot& audioSnapshot() const noexcept { return m_audioSnap; }
+  // Audio volume / node helpers (PipeWire/PulseAudio async, throttled & non-blocking)
   void setOutputVolumePercent(int pct);
   void setInputVolumePercent(int pct);
   void setOutputMuted(bool muted);
@@ -207,12 +191,9 @@ public:
   static void openTerminalCommand(const QString& cmd);
 
 signals:
-  void storeChanged();
-  void keyChanged(const QString& section, const QString& key, const QVariant& value);
   void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
   void monitorsReady();
   void bluetoothReady();
-  void audioDevicesReady();
   void wallpapersReady();
   void wallpaperThumbReady(const QString& path);
   void activeDesktopWallpaperReady(const QString& path);
@@ -220,14 +201,12 @@ signals:
   void toastMessage(const QString& msg);
 
 private:
-  QVariant getValue(const QString& section, const QString& key);
-  void applyOptimisticAndLocalTheme(const QString& section, const QVariantMap& requested,
-                                    const QJsonObject& applied);
-  void syncLocalThemeFromStore();
+  void handleHyprReply(int id, const QString& reply, bool ok);
   void pumpWallpaperApply();
   void pumpDdcWrite();
 
   std::shared_ptr<lerp::kit::UiDispatcher<SettingsBackend>> m_disp;
+  SettingsCore::TypedSettings* m_typed = nullptr;
   SettingsCore::SettingsAdminClient* m_client = nullptr;
   quint64 m_activeDisplayPreviewId = 0;
   int m_displayPreviewSecsLeft = 0;
@@ -236,7 +215,6 @@ private:
   int m_displayCancelReqId = -1;
   int m_displayPreCancelReqId = -1;
   QString m_queuedDisplayPreviewCmd;
-  std::unordered_map<std::string, QVariantMap> m_optimistic;
   NetworkBridge* m_network = nullptr;
   BluetoothBridge* m_btBridge = nullptr;
   AudioBridge* m_audio = nullptr;
@@ -259,8 +237,6 @@ private:
   int m_displayStatusReqId = -1;
   std::vector<MonitorInfo> m_monitors;
   BluetoothState m_btState;
-  AudioSnapshot m_audioSnap;
-  bool m_audioRefreshing = false;
 
   // Coalescing timers for slider drags (prevent subprocess/IPC storms)
   QTimer* m_outVolTimer = nullptr;
