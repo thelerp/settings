@@ -292,7 +292,10 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
 
 // Keyboard Page
 void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
-  auto& inp = ctx.backend->settings().input();
+  auto* be = ctx.backend;
+  auto* sysInfo = be->sysInfo();
+  auto& inp = be->settings().input();
+
   auto* g1 = makeGroup(root, QStringLiteral("Typing & Repeat"));
   g1->addRow(
       lerp::kit::ui::SliderRow(QStringLiteral("Key repeat rate"))
@@ -302,7 +305,7 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
           .step(5)
           .decimals(0)
           .unitSuffix(QStringLiteral("/s"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDoubleDebounced(inp.kbRepeatRate, ctx.pageScope))
           .get());
   g1->addRow(
@@ -312,63 +315,211 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
           .step(25)
           .decimals(0)
           .unitSuffix(QStringLiteral("ms"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDoubleDebounced(inp.kbRepeatDelay, ctx.pageScope))
           .get());
 
-  auto* g2 = makeGroup(root, QStringLiteral("Input Sources"));
-  std::vector<QString> layoutLabels = {
-      QStringLiteral("US English (us)"), QStringLiteral("US + Arabic (us,ara)"),
-      QStringLiteral("US + French (us,fr)"), QStringLiteral("US + German (us,de)"),
-      QStringLiteral("US + Spanish (us,es)"), QStringLiteral("US + Russian (us,ru)"),
-  };
-  std::vector<QString> layoutVals = {
-      QStringLiteral("us"), QStringLiteral("us,ara"), QStringLiteral("us,fr"),
-      QStringLiteral("us,de"), QStringLiteral("us,es"), QStringLiteral("us,ru"),
-  };
-  const QString curLayout = inp.kbLayout.get().trimmed();
-  int lIdx = 0;
-  if (!curLayout.isEmpty()) {
-    bool found = false;
-    for (int i = 0; i < static_cast<int>(layoutVals.size()); ++i) {
-      if (layoutVals[static_cast<std::size_t>(i)] == curLayout) {
-        lIdx = i;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      layoutLabels.insert(layoutLabels.begin(), QStringLiteral("Custom (%1)").arg(curLayout));
-      layoutVals.insert(layoutVals.begin(), curLayout);
-      lIdx = 0;
-    }
-  }
-  auto* layoutCombo = addComboRow(g2, QStringLiteral("Keyboard layouts"),
-                                  QStringLiteral("XKB layouts cycled with Alt+Shift"), layoutLabels, lIdx,
-                                  [&inp, layoutVals](int i) {
-                                    if (i < 0 || i >= static_cast<int>(layoutVals.size())) return;
-                                    inp.kbLayout.set(layoutVals[static_cast<std::size_t>(i)]);
-                                  },
-                                  IconId::Globe);
-  inp.kbLayout.observe(ctx.pageScope, [layoutCombo, layoutVals](const QString& cur) {
-    const QString trimmed = cur.trimmed();
-    for (int i = 0; i < static_cast<int>(layoutVals.size()); ++i) {
-      if (layoutVals[static_cast<std::size_t>(i)] == trimmed) {
-        layoutCombo->setSelectedIndex(i);
-        break;
-      }
-    }
-  });
+  auto catalog = std::make_shared<std::vector<XkbLayoutEntry>>();
+  auto nameByCode = std::make_shared<QHash<QString, QString>>();
 
-  const QString kbOpt = inp.kbOptions.get().isEmpty()
-                            ? QStringLiteral("grp:alt_shift_toggle")
-                            : inp.kbOptions.get();
-  if (kbOpt == QLatin1String("grp:alt_shift_toggle")) {
-    auto* sc = lerp::kit::ui::ShortcutLabel(QStringLiteral("Alt+Shift")).get();
-    addActionRow(g2, QStringLiteral("Layout switch shortcut"), kbOpt, sc);
-  } else {
-    addValueRow(g2, QStringLiteral("Layout switch shortcut"), kbOpt);
-  }
+  auto ingestCatalog = [catalog, nameByCode](const QVariantList& list) {
+    catalog->clear();
+    nameByCode->clear();
+    catalog->reserve(static_cast<std::size_t>(list.size()));
+    for (const QVariant& item : list) {
+      const QVariantMap m = item.toMap();
+      const QString code = m.value(QStringLiteral("code")).toString().trimmed();
+      QString desc = m.value(QStringLiteral("description")).toString().trimmed();
+      if (desc.isEmpty()) desc = m.value(QStringLiteral("name")).toString().trimmed();
+      if (code.isEmpty()) continue;
+      if (desc.isEmpty()) desc = code;
+      catalog->push_back({code, desc});
+      nameByCode->insert(code.toLower(), desc);
+    }
+  };
+
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<SystemInfo> safeSysInfo(sysInfo);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  auto openAddSourceDialog = [safeWin, safeBe, safeSysInfo, catalog, ingestCatalog, toast = ctx.showToast]() {
+    auto* winPtr = safeWin.data();
+    auto* rawBe = safeBe.data();
+    if (!winPtr || !rawBe) return;
+    if (catalog->empty() && safeSysInfo) {
+      ingestCatalog(safeSysInfo->xkbLayouts());
+    }
+
+    const QStringList activeCodes = parseKbLayouts(rawBe->settings().input().kbLayout.get());
+    QVector<SearchablePickerItem> items;
+    items.reserve(static_cast<qsizetype>(catalog->size()));
+    for (const auto& entry : *catalog) {
+      items.push_back({
+          .id = entry.code,
+          .title = entry.description.isEmpty() ? entry.code : entry.description,
+          .subtitle = entry.code,
+          .searchText = {},
+          .active = activeCodes.contains(entry.code, Qt::CaseInsensitive),
+      });
+    }
+
+    showSearchablePickerModal(winPtr, {
+        .title = QStringLiteral("Add Input Source"),
+        .placeholder = QStringLiteral("Search XKB layouts by name or code…"),
+        .emptyText = QStringLiteral("No matching input sources"),
+        .activeTag = QStringLiteral("Added"),
+        .items = std::move(items),
+        .onPick = [safeBe, toast](const SearchablePickerItem& picked) {
+          auto* b = safeBe.data();
+          if (!b) return;
+          QStringList current = parseKbLayouts(b->settings().input().kbLayout.get());
+          if (current.contains(picked.id, Qt::CaseInsensitive)) {
+            if (toast) toast(QStringLiteral("%1 is already added").arg(picked.title));
+            return;
+          }
+          current.append(picked.id);
+          b->settings().input().kbLayout.set(current.join(QLatin1Char(',')));
+        },
+    });
+  };
+
+  auto* addSourceBtn = makeActionButton(QStringLiteral("+ Add Input Source…"), ButtonVariant::Utility,
+                                        openAddSourceDialog, Tokens::ControlSize::Sm);
+  auto* sourcesGroup = makeGroup(root, QStringLiteral("Input Sources"), addSourceBtn);
+  QPointer<PreferencesGroup> safeSourcesGroup(sourcesGroup);
+
+  auto rebuildSources = std::make_shared<std::function<void()>>();
+  *rebuildSources = [safeSourcesGroup, safeBe, nameByCode]() {
+    auto* grp = safeSourcesGroup.data();
+    auto* rawBe = safeBe.data();
+    if (!grp || !rawBe) return;
+    grp->clearRows();
+    const QStringList layouts = parseKbLayouts(rawBe->settings().input().kbLayout.get());
+    const int count = static_cast<int>(layouts.size());
+
+    for (int i = 0; i < count; ++i) {
+      const QString code = layouts[i];
+      const QString human = nameByCode->value(code.toLower(), code.toUpper());
+      const QString sub = (i == 0) ? QStringLiteral("%1 · Default").arg(code) : code;
+
+      auto* actions = makeReorderSuffix(
+          i, count,
+          [safeBe, i](int delta) {
+            auto* b = safeBe.data();
+            if (!b) return;
+            QStringList cur = parseKbLayouts(b->settings().input().kbLayout.get());
+            const int target = i + delta;
+            if (i < 0 || i >= cur.size() || target < 0 || target >= cur.size()) return;
+            cur.swapItemsAt(i, target);
+            b->settings().input().kbLayout.set(cur.join(QLatin1Char(',')));
+          },
+          [safeBe, i]() {
+            auto* b = safeBe.data();
+            if (!b) return;
+            QStringList cur = parseKbLayouts(b->settings().input().kbLayout.get());
+            if (cur.size() <= 1 || i < 0 || i >= cur.size()) return;
+            cur.removeAt(i);
+            b->settings().input().kbLayout.set(cur.join(QLatin1Char(',')));
+          },
+          count > 1);
+      addActionRow(grp, human, sub, actions, IconId::Globe);
+    }
+    relayoutAncestors(grp);
+  };
+
+  QObject::connect(sysInfo, &SystemInfo::xkbLayoutsReady, ctx.pageScope,
+                   [ingestCatalog, rebuildSources](const QVariantList& list) {
+                     ingestCatalog(list);
+                     (*rebuildSources)();
+                   });
+  inp.kbLayout.observe(ctx.pageScope, [safeScope, rebuildSources](const QString&) {
+    if (safeScope) QTimer::singleShot(0, safeScope, [rebuildSources]() { (*rebuildSources)(); });
+  }, false);
+
+  (*rebuildSources)();
+  sysInfo->refreshXkbLayouts();
+
+  auto* switchGroup = makeGroup(root, QStringLiteral("Input Source Switching"));
+  switchGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Switch Input Source per Window"))
+          .subtitle(QStringLiteral("Remember the active keyboard layout individually for each window"))
+          .bindChecked(SettingsCore::bind(inp.kbSwitchPerWindow, ctx.pageScope))
+          .get());
+
+  const std::vector<QString> grpLabels = {
+      QStringLiteral("Alt+Shift"), QStringLiteral("Super+Space"), QStringLiteral("Ctrl+Shift"),
+      QStringLiteral("Caps Lock"), QStringLiteral("Disabled"),
+  };
+  const std::vector<QString> grpTokens = {
+      QStringLiteral("grp:alt_shift_toggle"), QStringLiteral("grp:win_space_toggle"),
+      QStringLiteral("grp:ctrl_shift_toggle"), QStringLiteral("grp:caps_toggle"),
+      QString(),
+  };
+  auto grpIndexFor = [grpTokens](const QString& kbOpts) {
+    const QString tok = extractKbOptionByPrefix(kbOpts, QLatin1StringView("grp:"));
+    for (int i = 0; i < static_cast<int>(grpTokens.size()); ++i) {
+      if (grpTokens[static_cast<std::size_t>(i)] == tok) return i;
+    }
+    return static_cast<int>(grpTokens.size()) - 1;
+  };
+  auto* grpCombo = addComboRow(
+      switchGroup, QStringLiteral("Layout Switch Shortcut"),
+      QStringLiteral("Key combination used to cycle active input sources"),
+      grpLabels, grpIndexFor(inp.kbOptions.get()),
+      [safeBe, grpTokens](int idx) {
+        auto* rawBe = safeBe.data();
+        if (!rawBe || idx < 0 || idx >= static_cast<int>(grpTokens.size())) return;
+        auto& kbOpts = rawBe->settings().input().kbOptions;
+        const QString next = replaceKbOptionByPrefix(kbOpts.get(), QLatin1StringView("grp:"),
+                                                     grpTokens[static_cast<std::size_t>(idx)]);
+        kbOpts.set(next);
+      },
+      IconId::Command);
+
+  auto* composeGroup = makeGroup(root, QStringLiteral("Special Character Entry"));
+  const std::vector<QString> composeLabels = {
+      QStringLiteral("Disabled"), QStringLiteral("Right Alt"), QStringLiteral("Right Ctrl"),
+      QStringLiteral("Menu"), QStringLiteral("Caps Lock"),
+  };
+  const std::vector<QString> composeTokens = {
+      QString(), QStringLiteral("compose:ralt"), QStringLiteral("compose:rctrl"),
+      QStringLiteral("compose:menu"), QStringLiteral("compose:caps"),
+  };
+  auto composeIndexFor = [composeTokens](const QString& kbOpts) {
+    const QString tok = extractKbOptionByPrefix(kbOpts, QLatin1StringView("compose:"));
+    for (int i = 0; i < static_cast<int>(composeTokens.size()); ++i) {
+      if (composeTokens[static_cast<std::size_t>(i)] == tok) return i;
+    }
+    return 0;
+  };
+  auto* composeCombo = addComboRow(
+      composeGroup, QStringLiteral("Compose Key"),
+      QStringLiteral("Combine key sequences to type accented and special characters"),
+      composeLabels, composeIndexFor(inp.kbOptions.get()),
+      [safeBe, composeTokens](int idx) {
+        auto* rawBe = safeBe.data();
+        if (!rawBe || idx < 0 || idx >= static_cast<int>(composeTokens.size())) return;
+        auto& kbOpts = rawBe->settings().input().kbOptions;
+        const QString next = replaceKbOptionByPrefix(kbOpts.get(), QLatin1StringView("compose:"),
+                                                     composeTokens[static_cast<std::size_t>(idx)]);
+        kbOpts.set(next);
+      },
+      IconId::Type);
+
+  QPointer<ComboRow> safeGrpCombo(grpCombo);
+  QPointer<ComboRow> safeComposeCombo(composeCombo);
+  inp.kbOptions.observe(ctx.pageScope, [safeGrpCombo, safeComposeCombo, grpIndexFor, composeIndexFor](const QString& opts) {
+    if (safeGrpCombo) safeGrpCombo->setSelectedIndex(grpIndexFor(opts));
+    if (safeComposeCombo) safeComposeCombo->setSelectedIndex(composeIndexFor(opts));
+  }, false);
+
+  auto* shortcutsGroup = makeGroup(root, QStringLiteral("Keyboard Shortcuts"));
+  addNavRow(shortcutsGroup, QStringLiteral("View and Customize Shortcuts"),
+            QStringLiteral("Browse and rebind desktop and custom shortcuts"), {},
+            IconId::Command, [nav = ctx.navigate]() {
+              if (nav) nav(QStringLiteral("keyboard-shortcuts"), {});
+            });
 }
 
 // Mouse Page
