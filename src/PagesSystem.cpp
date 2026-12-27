@@ -1559,7 +1559,33 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
   auto* sd = be->systemd();
   auto* upd = be->updates();
 
-  // Compact device identity banner card (native Card)
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<SystemdBridge> safeSd(sd);
+  QPointer<Window> safeWin(ctx.win);
+
+  const QString initialHost = QSysInfo::machineHostName().trimmed();
+  const QString hwModel = be->systemHardwareModel();
+  const QString fwVersion = be->systemFirmwareVersion();
+  const QString osType = QSysInfo::WordSize == 64 ? QStringLiteral("64-bit") : QStringLiteral("32-bit");
+
+  struct AboutSnapshot {
+    QString hostname;
+    QString hardwareModel;
+    QString firmwareVersion;
+    QString osName = QStringLiteral("Linux");
+    QString osType;
+    QString kernel;
+    QString cpu;
+    QString gpu;
+    QString memory;
+    QString compositor = QStringLiteral("Hyprlerp · Lerp Shell");
+  };
+  auto snapshot = std::make_shared<AboutSnapshot>();
+  snapshot->hostname = initialHost;
+  snapshot->hardwareModel = hwModel;
+  snapshot->firmwareVersion = fwVersion;
+  snapshot->osType = osType;
+
   Label* hostLbl = nullptr;
   Label* osSubLbl = nullptr;
   Chip* memChip = nullptr;
@@ -1567,11 +1593,11 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                     .align(FlexAlign::Center)
                     .spacing(Tokens::Space::Md)
                     .children(
-                        lerp::kit::ui::Child(makeHeroIconBox(IconId::Monitor, Tokens::ControlSize::Header, 22.0), 0.0),
+                        lerp::kit::ui::Child(makeHeroIconBox(IconId::Monitor, Tokens::ControlSize::Header, Tokens::ControlSize::ToolbarIcon), 0.0),
                         lerp::kit::ui::VStack()
                             .spacing(Tokens::Space::Xxs)
                             .children(
-                                lerp::kit::ui::Text(QStringLiteral("Lerp Workstation"))
+                                lerp::kit::ui::Text(initialHost.isEmpty() ? QStringLiteral("Workstation") : initialHost)
                                     .font(Tokens::Type::Title, QFont::DemiBold)
                                     .color(ColorRole::Text)
                                     .elide(TextElide::Right)
@@ -1586,15 +1612,67 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                     .get();
   makeContentCard(root, idRow);
 
-  // Hardware & Storage
-  auto* hwGroup = makeGroup(root, QStringLiteral("Hardware & Storage"));
+  auto* devGroup = makeGroup(root, QStringLiteral("Device Identity"));
+  EntryRow* deviceNameEntry = nullptr;
+  auto* devRow = lerp::kit::ui::EntryRow(QStringLiteral("Device Name"))
+                     .text(initialHost)
+                     .placeholder(QStringLiteral("Enter device name"))
+                     .showApply(true)
+                     .ref(deviceNameEntry)
+                     .get();
+  QPointer<EntryRow> safeDevEntry(deviceNameEntry);
+  devRow->setOnTextChanged([safeDevEntry](const QString&) {
+    if (safeDevEntry) safeDevEntry->setErrorText({});
+  });
+  devRow->setOnApply([safeSd, safeDevEntry](const QString& rawName) {
+    if (!safeSd || !safeDevEntry) return;
+    const QString pretty = rawName.trimmed();
+    const QString staticName = sanitizeStaticHostname(pretty);
+    if (pretty.isEmpty() || !SystemdBridge::isValidStaticHostname(staticName) ||
+        !SystemdBridge::isValidPrettyHostname(pretty)) {
+      safeDevEntry->setErrorText(QStringLiteral("Enter a valid device name (letters, digits, spaces, or hyphens)."));
+      return;
+    }
+    safeDevEntry->setErrorText({});
+    safeSd->setHostname(staticName, pretty);
+  });
+  devGroup->addRow(devRow);
+
+  auto* copyDetailsBtn = makeActionButton(
+      QStringLiteral("Copy System Details"), ButtonVariant::Utility,
+      [snapshot, toast = ctx.showToast]() {
+        QStringList lines;
+        lines << QStringLiteral("Device Name: %1").arg(snapshot->hostname.isEmpty() ? QStringLiteral("—") : snapshot->hostname);
+        if (!snapshot->hardwareModel.isEmpty())
+          lines << QStringLiteral("Hardware Model: %1").arg(snapshot->hardwareModel);
+        if (!snapshot->firmwareVersion.isEmpty())
+          lines << QStringLiteral("Firmware Version: %1").arg(snapshot->firmwareVersion);
+        lines << QStringLiteral("Operating System: %1").arg(snapshot->osName);
+        lines << QStringLiteral("OS Type: %1").arg(snapshot->osType);
+        if (!snapshot->kernel.isEmpty())
+          lines << QStringLiteral("Kernel: %1").arg(snapshot->kernel);
+        if (!snapshot->cpu.isEmpty())
+          lines << QStringLiteral("Processor: %1").arg(snapshot->cpu);
+        if (!snapshot->gpu.isEmpty())
+          lines << QStringLiteral("Graphics: %1").arg(snapshot->gpu);
+        if (!snapshot->memory.isEmpty())
+          lines << QStringLiteral("Memory: %1").arg(snapshot->memory);
+        lines << QStringLiteral("Compositor & Shell: %1").arg(snapshot->compositor);
+        SettingsBackend::copyTextToClipboard(lines.join(QLatin1Char('\n')));
+        if (toast) toast(QStringLiteral("System details copied to clipboard"));
+      },
+      Tokens::ControlSize::Sm);
+
+  auto* hwGroup = makeGroup(root, QStringLiteral("Hardware & Software"), copyDetailsBtn);
+  addValueRow(hwGroup, QStringLiteral("Hardware Model"), hwModel.isEmpty() ? QStringLiteral("—") : hwModel);
+  addValueRow(hwGroup, QStringLiteral("Firmware Version"), fwVersion.isEmpty() ? QStringLiteral("—") : fwVersion);
+  addValueRow(hwGroup, QStringLiteral("OS Type"), osType);
   auto* cpuVal = addValueRow(hwGroup, QStringLiteral("Processor"), QStringLiteral("Detecting…"));
   auto* gpuVal = addValueRow(hwGroup, QStringLiteral("Graphics"), QStringLiteral("Detecting…"));
   auto* memVal = addValueRow(hwGroup, QStringLiteral("Memory"), QStringLiteral("—"));
 
   Label* diskTitle = nullptr;
   Label* diskAvail = nullptr;
-  ProgressBar* diskBar = nullptr;
   double diskRatio = 0.4;
   bool hasRootVol = false;
   {
@@ -1623,81 +1701,81 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                                        .align(TextAlign::End)
                                        .ref(diskAvail)),
                            lerp::kit::ui::ProgressBar(diskRatio)
-                               .barHeight(6.0)
+                               .barHeight(Tokens::Space::Sm - Tokens::Space::Xxs)
                                .also([hasRootVol, diskRatio](ProgressBar* b) {
                                  if (hasRootVol) b->setColorRole(diskRatio > 0.85 ? ColorRole::Danger : ColorRole::Accent);
-                               })
-                               .ref(diskBar))
+                               }))
                        .get();
   makeContentCard(root, diskBody);
 
-  // Software & Updates
   auto* swGroup = makeGroup(root, QStringLiteral("Software & Updates"));
   auto updAction = makeSpinnerAction(QStringLiteral("Check now"));
   auto* updRow = addActionRow(swGroup, QStringLiteral("Software updates"),
                               QStringLiteral("Check for system and desktop package updates"),
                               updAction.container, IconId::Download);
-  updAction.button->setOnClick([upd, updAction, updRow]() {
+  QPointer<UpdatesBridge> safeUpd(upd);
+  QPointer<ActionRow> safeUpdRow(updRow);
+  updAction.button->setOnClick([safeUpd, updAction, safeUpdRow]() {
+    if (!safeUpd) return;
     updAction.setBusy(true, QStringLiteral("Checking…"), QStringLiteral("Check now"));
-    updRow->setSubtitle(QStringLiteral("Checking repositories…"));
-    upd->checkAll(false);
+    if (safeUpdRow) safeUpdRow->setSubtitle(QStringLiteral("Checking repositories…"));
+    safeUpd->checkAll(false);
   });
   auto* osRowVal = addValueRow(swGroup, QStringLiteral("Operating System"), QStringLiteral("Linux"));
   auto* compVal = addValueRow(swGroup, QStringLiteral("Compositor & Shell"), QStringLiteral("Hyprlerp · Lerp Shell"));
 
   buildLerpDesktopSection(root, ctx);
 
-  // Date, Time & Language
   auto* sysGroup = makeGroup(root, QStringLiteral("Date, Time & Language"));
-  auto* ntpRow = addSwitchRow(sysGroup, QStringLiteral("Automatic date & time"),
-                              QStringLiteral("Synchronize system clock via NTP"), true,
-                              [sd](bool on) { sd->setNtp(on); }, IconId::Clock);
+  Label* dtTrailLbl = nullptr;
+  auto* dtRow = lerp::kit::ui::ActionRow(QStringLiteral("Date & Time"))
+                    .subtitle(QStringLiteral("Automatic time sync, time zone, and clock display"))
+                    .icon(IconId::Clock, ColorRole::TextMuted)
+                    .chevron(true)
+                    .suffix(lerp::kit::ui::Text(SystemdBridge::readLocalTimezone())
+                                .fontSize(Tokens::Type::BodySm)
+                                .color(ColorRole::TextSecondary)
+                                .ref(dtTrailLbl))
+                    .onActivated([nav = ctx.navigate]() {
+                      if (nav) nav(QStringLiteral("date-time"), {});
+                    })
+                    .get();
+  sysGroup->addRow(dtRow);
 
-  auto& s = be->settings();
-  auto& sys = s.system();
-  const std::vector<QString> langLabels = {
-      QStringLiteral("System Default"), QStringLiteral("English"), QStringLiteral("Русский"), QStringLiteral("Español"),
-  };
-  const std::vector<QString> langCodes = {QStringLiteral("auto"), QStringLiteral("en"), QStringLiteral("ru"), QStringLiteral("es")};
-  const QString curLang = sys.language.get().isEmpty() ? QStringLiteral("auto") : sys.language.get();
-  int lIdx = 0;
-  for (int i = 0; i < 4; ++i) {
-    if (langCodes[static_cast<std::size_t>(i)] == curLang) lIdx = i;
-  }
-  auto* langCombo = addComboRow(sysGroup, QStringLiteral("Interface language"), {}, langLabels, lIdx, [&sys, langCodes](int i) {
-    if (i >= 0 && i < static_cast<int>(langCodes.size())) {
-      sys.language.set(langCodes[static_cast<std::size_t>(i)]);
-    }
-  }, IconId::Globe);
-  sys.language.observe(ctx.pageScope, [langCombo, langCodes](const QString& cur) {
-    for (int i = 0; i < static_cast<int>(langCodes.size()); ++i) {
-      if (langCodes[static_cast<std::size_t>(i)] == cur) {
-        langCombo->setSelectedIndex(i);
-        break;
-      }
-    }
-  });
-  sysGroup->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Week starts on Monday"))
-          .bindChecked(SettingsCore::bind(s.bar().weekStartsMonday, ctx.pageScope))
-          .get());
+  Label* regTrailLbl = nullptr;
+  auto* regRow = lerp::kit::ui::ActionRow(QStringLiteral("Region & Language"))
+                     .subtitle(QStringLiteral("Interface language and system locale formats"))
+                     .icon(IconId::Globe, ColorRole::TextMuted)
+                     .chevron(true)
+                     .suffix(lerp::kit::ui::Text(QStringLiteral("System Default"))
+                                 .fontSize(Tokens::Type::BodySm)
+                                 .color(ColorRole::TextSecondary)
+                                 .ref(regTrailLbl))
+                     .onActivated([nav = ctx.navigate]() {
+                       if (nav) nav(QStringLiteral("region"), {});
+                     })
+                     .get();
+  sysGroup->addRow(regRow);
 
-  // Sharing Group (populated dynamically when systemd reports SSH/SMB units)
   auto* shareGroup = makeGroup(root, QStringLiteral("Sharing"));
   shareGroup->setVisibleInLayout(false);
 
-  // Startup & Diagnostics
   auto* mGroup = makeGroup(root, QStringLiteral("Startup & Diagnostics"));
   addNavRow(mGroup, QStringLiteral("Login Items & Extensions"),
             QStringLiteral("Manage autostart applications and background user services"), {},
-            IconId::Power, [nav = ctx.navigate]() { nav(QStringLiteral("login-items"), {}); });
+            IconId::Power, [nav = ctx.navigate]() {
+              if (nav) nav(QStringLiteral("login-items"), {});
+            });
   addNavRow(mGroup, QStringLiteral("Configuration Health"),
             QStringLiteral("Inspect schema diagnostics for config.json"), {},
-            IconId::Info, [nav = ctx.navigate]() { nav(QStringLiteral("diagnostics"), {}); });
+            IconId::Info, [nav = ctx.navigate]() {
+              if (nav) nav(QStringLiteral("diagnostics"), {});
+            });
   addNavRow(mGroup, QStringLiteral("About Lerp Settings"),
             QStringLiteral("Version, license, and credits"), {},
-            IconId::Sparkles, [win = ctx.win]() {
-              showAboutDialog(win, {
+            IconId::Sparkles, [safeWin]() {
+              if (!safeWin) return;
+              showAboutDialog(safeWin, {
                   .icon = IconId::Sliders,
                   .applicationName = QStringLiteral("Lerp Settings"),
                   .version = QStringLiteral("1.0.0"),
@@ -1709,47 +1787,70 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
               });
             });
 
-  // Reset Group (ButtonRow + AlertDialog confirmation)
   auto* rGroup = makeGroup(root, QStringLiteral("Reset"));
   addButtonRow(rGroup, QStringLiteral("Reset Appearance Settings"), RowTone::Destructive,
-               [win = ctx.win, be, toast = ctx.showToast]() {
-                 showAlertDialog(win, {
-                     .icon = IconId::Reset,
-                     .heading = QStringLiteral("Reset Appearance Settings?"),
-                     .body = QStringLiteral("Default dark theme, frosted surfaces, accent color, and typography will be restored."),
-                     .responses = {
-                         {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
-                         {QStringLiteral("reset"), QStringLiteral("Reset"), RowTone::Destructive, true},
-                     },
-                     .onResponse = [be, toast](const QString& id) {
-                       if (id != QLatin1String("reset")) return;
-                       be->reset(QStringLiteral("appearance"));
-                       be->reset(QStringLiteral("glass"));
-                       if (toast) toast(QStringLiteral("Appearance reset to defaults"));
-                     },
-                 });
+               [safeWin, safeBe, toast = ctx.showToast]() {
+                 if (!safeWin || !safeBe) return;
+                 showDestructiveConfirmDialog(
+                     safeWin, IconId::Reset, QStringLiteral("Reset Appearance Settings?"),
+                     QStringLiteral("Default dark theme, frosted surfaces, accent color, and typography will be restored."),
+                     QStringLiteral("Reset"), [safeBe, safeWin, toast]() {
+                       if (!safeBe) return;
+                       safeBe->reset(QStringLiteral("appearance"));
+                       safeBe->reset(QStringLiteral("glass"));
+                       if (safeWin && toast) toast(QStringLiteral("Appearance reset to defaults"));
+                     });
                },
                IconId::Reset);
 
-  QObject::connect(info, &SystemInfo::aboutInfoReady, ctx.pageScope,
-                   [hostLbl, osSubLbl, memChip, cpuVal, gpuVal, memVal, diskTitle, diskAvail, osRowVal, compVal](const QVariantMap& kv) {
-                     const QString hn = kv.value(QStringLiteral("hostname")).toString();
-                     if (!hn.isEmpty()) hostLbl->setText(hn);
-                     const QString os = kv.value(QStringLiteral("pretty"), kv.value(QStringLiteral("osname"), QStringLiteral("Linux"))).toString();
-                     const QString kern = kv.value(QStringLiteral("kernel")).toString();
-                     osSubLbl->setText(kern.isEmpty() ? os : QStringLiteral("%1 · Kernel %2").arg(os, kern));
-                     osRowVal->setText(os);
+  QPointer<Label> safeHostLbl(hostLbl);
+  QPointer<Label> safeOsSubLbl(osSubLbl);
+  QPointer<Chip> safeMemChip(memChip);
+  QPointer<Label> safeCpuVal(cpuVal);
+  QPointer<Label> safeGpuVal(gpuVal);
+  QPointer<Label> safeMemVal(memVal);
+  QPointer<Label> safeDiskTitle(diskTitle);
+  QPointer<Label> safeDiskAvail(diskAvail);
+  QPointer<Label> safeOsRowVal(osRowVal);
+  QPointer<Label> safeCompVal(compVal);
+  QPointer<Label> safeDtTrail(dtTrailLbl);
+  QPointer<Label> safeRegTrail(regTrailLbl);
+  QPointer<PreferencesGroup> safeShareGroup(shareGroup);
 
-                     cpuVal->setText(kv.value(QStringLiteral("cpu"), QStringLiteral("—")).toString());
-                     gpuVal->setText(kv.value(QStringLiteral("gpu"), QStringLiteral("—")).toString());
+  QObject::connect(info, &SystemInfo::aboutInfoReady, ctx.pageScope,
+                   [snapshot, safeHostLbl, safeOsSubLbl, safeMemChip, safeCpuVal, safeGpuVal,
+                    safeMemVal, safeDiskTitle, safeDiskAvail, safeOsRowVal, safeCompVal](
+                       const QVariantMap& kv) {
+                     const QString hn = kv.value(QStringLiteral("hostname")).toString();
+                     if (!hn.isEmpty()) {
+                       snapshot->hostname = hn;
+                       if (safeHostLbl) safeHostLbl->setText(hn);
+                     }
+                     const QString os = kv.value(QStringLiteral("pretty"),
+                                                 kv.value(QStringLiteral("osname"), QStringLiteral("Linux"))).toString();
+                     const QString kern = kv.value(QStringLiteral("kernel")).toString();
+                     snapshot->osName = os;
+                     snapshot->kernel = kern;
+                     if (safeOsSubLbl) {
+                       safeOsSubLbl->setText(kern.isEmpty() ? os : QStringLiteral("%1 · Kernel %2").arg(os, kern));
+                     }
+                     if (safeOsRowVal) safeOsRowVal->setText(os);
+
+                     const QString cpu = kv.value(QStringLiteral("cpu"), QStringLiteral("—")).toString();
+                     const QString gpu = kv.value(QStringLiteral("gpu"), QStringLiteral("—")).toString();
                      const QString mem = kv.value(QStringLiteral("mem"), QStringLiteral("—")).toString();
-                     memVal->setText(mem);
-                     if (!mem.isEmpty() && mem != QLatin1String("—")) memChip->setText(mem);
+                     snapshot->cpu = cpu;
+                     snapshot->gpu = gpu;
+                     snapshot->memory = mem;
+                     if (safeCpuVal) safeCpuVal->setText(cpu);
+                     if (safeGpuVal) safeGpuVal->setText(gpu);
+                     if (safeMemVal) safeMemVal->setText(mem);
+                     if (safeMemChip && !mem.isEmpty() && mem != QLatin1String("—")) safeMemChip->setText(mem);
 
                      const QString dt = kv.value(QStringLiteral("disk")).toString();
-                     if (!dt.isEmpty()) diskTitle->setText(dt);
+                     if (safeDiskTitle && !dt.isEmpty()) safeDiskTitle->setText(dt);
                      const QString ds = kv.value(QStringLiteral("disksub")).toString();
-                     if (!ds.isEmpty()) diskAvail->setText(ds);
+                     if (safeDiskAvail && !ds.isEmpty()) safeDiskAvail->setText(ds);
 
                      const QString hyprV = kv.value(QStringLiteral("hyprland")).toString();
                      const QString shellV = kv.value(QStringLiteral("shell")).toString();
@@ -1759,88 +1860,151 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
                                                     : QStringLiteral("Hyprlerp %1").arg(hyprV));
                        parts.append(shellV.isEmpty() ? QStringLiteral("Lerp Shell")
                                                      : QStringLiteral("Lerp Shell %1").arg(shellV));
-                       compVal->setText(parts.join(QStringLiteral(" · ")));
+                       snapshot->compositor = parts.join(QStringLiteral(" · "));
+                       if (safeCompVal) safeCompVal->setText(snapshot->compositor);
                      }
                    });
 
-  QObject::connect(sd, &SystemdBridge::timedateReady, ctx.pageScope, [ntpRow](const QVariantMap& td) {
-    const bool avail = td.value(QStringLiteral("available"), true).toBool();
-    ntpRow->setEnabled(avail);
-    ntpRow->toggleSwitch()->setEnabled(avail);
-    ntpRow->setChecked(td.value(QStringLiteral("ntp"), true).toBool());
-    const QString tz = td.value(QStringLiteral("timezone")).toString();
-    ntpRow->setSubtitle(tz.isEmpty() ? QStringLiteral("Synchronize system clock via NTP")
-                                     : QStringLiteral("Time zone · %1").arg(tz));
+  QObject::connect(sd, &SystemdBridge::hostnameReady, ctx.pageScope,
+                   [snapshot, safeHostLbl, safeDevEntry](const QVariantMap& hn) {
+                     const QString pretty = hn.value(QStringLiteral("prettyHostname")).toString().trimmed();
+                     const QString host = hn.value(QStringLiteral("hostname")).toString().trimmed();
+                     const QString display = !pretty.isEmpty() ? pretty : host;
+                     if (!display.isEmpty()) {
+                       snapshot->hostname = display;
+                       if (safeHostLbl) safeHostLbl->setText(display);
+                       if (safeDevEntry) safeDevEntry->setText(display);
+                     }
+                   });
+
+  QObject::connect(sd, &SystemdBridge::hostnameChanged, ctx.pageScope, [safeSd]() {
+    if (safeSd) safeSd->refreshHostname();
   });
 
-  QObject::connect(sd, &SystemdBridge::sharingReady, ctx.pageScope, [shareGroup, sd](const QVariantMap& sh) {
-    const bool ok = sh.value(QStringLiteral("systemdOk")).toBool();
-    const bool hasSsh = sh.value(QStringLiteral("sshInstalled")).toBool();
-    const bool hasSmb = sh.value(QStringLiteral("smbInstalled")).toBool();
-    shareGroup->clearRows();
-    shareGroup->setVisibleInLayout(ok && (hasSsh || hasSmb));
-    if (!ok || (!hasSsh && !hasSmb)) return;
+  QObject::connect(sd, &SystemdBridge::operationFinished, ctx.pageScope,
+                   [safeSd, safeWin, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (op == QLatin1String("setHostname")) {
+                       if (ok && safeSd) safeSd->refreshHostname();
+                       if (safeWin && toast) {
+                         toast(ok ? QStringLiteral("Device name updated")
+                                  : (err.isEmpty() ? QStringLiteral("Could not update device name") : err));
+                       }
+                     } else if (op == QLatin1String("setUnitEnabled")) {
+                       if (safeSd) safeSd->refreshSharing();
+                       if (!ok && safeWin && toast) {
+                         toast(err.isEmpty() ? QStringLiteral("Could not update sharing service") : err);
+                       }
+                     }
+                   });
 
-    if (hasSsh) {
-      const QString su = sh.value(QStringLiteral("sshUnit"), QStringLiteral("sshd.service")).toString();
-      const bool sshActive = sh.value(QStringLiteral("sshActive")).toBool();
-      auto* row = addSwitchRow(shareGroup, QStringLiteral("Remote login (SSH)"),
-                               sshActive ? QStringLiteral("Accepting SSH connections") : QStringLiteral("Disabled"),
-                               sshActive, {}, IconId::Terminal);
-      row->setOnToggled([sd, su, row](bool on) {
-        sd->setUnitEnabled(su, on, true);
-        row->setSubtitle(on ? QStringLiteral("Accepting SSH connections") : QStringLiteral("Disabled"));
-      });
-    }
-    if (hasSmb) {
-      const QString smu = sh.value(QStringLiteral("smbUnit"), QStringLiteral("smb.service")).toString();
-      const bool smbActive = sh.value(QStringLiteral("smbActive")).toBool();
-      auto* row = addSwitchRow(shareGroup, QStringLiteral("File sharing (SMB)"),
-                               smbActive ? QStringLiteral("Sharing folders over local network") : QStringLiteral("Disabled"),
-                               smbActive, {}, IconId::Share);
-      row->setOnToggled([sd, smu, row](bool on) {
-        sd->setUnitEnabled(smu, on, true);
-        row->setSubtitle(on ? QStringLiteral("Sharing folders over local network") : QStringLiteral("Disabled"));
-      });
-    }
+  QObject::connect(sd, &SystemdBridge::timedateReady, ctx.pageScope, [safeDtTrail](const QVariantMap& td) {
+    const QString tz = td.value(QStringLiteral("timezone")).toString().trimmed();
+    if (safeDtTrail && !tz.isEmpty()) safeDtTrail->setText(tz);
   });
 
-  QObject::connect(upd, &UpdatesBridge::checkFinished, ctx.pageScope, [updAction, updRow](const QVariantMap& res) {
-    updAction.setBusy(false, QStringLiteral("Checking…"), QStringLiteral("Check now"));
-    const int total = res.value(QStringLiteral("pkgCount")).toInt() + res.value(QStringLiteral("flatpakCount")).toInt();
-    updRow->setSubtitle(total > 0
-                            ? QStringLiteral("%1 update%2 available").arg(total).arg(total == 1 ? QString() : QStringLiteral("s"))
-                            : QStringLiteral("System is up to date"));
+  QObject::connect(sd, &SystemdBridge::localeReady, ctx.pageScope, [safeRegTrail](const QVariantMap& loc) {
+    const QString lang = loc.value(QStringLiteral("lang")).toString().trimmed();
+    if (safeRegTrail && !lang.isEmpty()) safeRegTrail->setText(lang);
   });
+
+  QObject::connect(sd, &SystemdBridge::sharingReady, ctx.pageScope,
+                   [safeShareGroup, safeSd, toast = ctx.showToast](const QVariantMap& sh) {
+                     if (!safeShareGroup) return;
+                     const bool ok = sh.value(QStringLiteral("systemdOk")).toBool();
+                     const bool hasSsh = sh.value(QStringLiteral("sshInstalled")).toBool();
+                     const bool hasSmb = sh.value(QStringLiteral("smbInstalled")).toBool();
+                     safeShareGroup->clearRows();
+                     safeShareGroup->setVisibleInLayout(ok && (hasSsh || hasSmb));
+                     if (!ok || (!hasSsh && !hasSmb)) return;
+
+                     if (hasSsh) {
+                       const QString su = sh.value(QStringLiteral("sshUnit"), QStringLiteral("sshd.service")).toString();
+                       const bool sshActive = sh.value(QStringLiteral("sshActive")).toBool();
+                       const QString host = sh.value(QStringLiteral("hostname"), QSysInfo::machineHostName()).toString().trimmed();
+                       const QString sshCmd = QStringLiteral("ssh %1").arg(host.isEmpty() ? QStringLiteral("localhost") : host);
+
+                       auto* sshRow = addSwitchRow(safeShareGroup, QStringLiteral("Remote login (SSH)"),
+                                                   sshActive ? QStringLiteral("Accepting SSH connections")
+                                                             : QStringLiteral("Disabled"),
+                                                   sshActive, {}, IconId::Terminal);
+
+                       auto* cmdSuffix =
+                           lerp::kit::ui::HStack()
+                               .align(FlexAlign::Center)
+                               .spacing(Tokens::Space::Sm)
+                               .children(
+                                   lerp::kit::ui::Text(sshCmd)
+                                       .fontSize(Tokens::Type::BodySm)
+                                       .color(ColorRole::TextSecondary),
+                                   lerp::kit::ui::Child(
+                                       makeActionButton(
+                                           QStringLiteral("Copy"), ButtonVariant::Utility,
+                                           [sshCmd, toast]() {
+                                             SettingsBackend::copyTextToClipboard(sshCmd);
+                                             if (toast) toast(QStringLiteral("SSH command copied to clipboard"));
+                                           },
+                                           Tokens::ControlSize::Sm),
+                                       0.0))
+                               .get();
+                       auto* cmdRow = addActionRow(safeShareGroup, QStringLiteral("SSH Login Command"),
+                                                   QStringLiteral("Connect from another device on your network"),
+                                                   cmdSuffix, IconId::Copy);
+                       cmdRow->setVisibleInLayout(sshActive);
+
+                       QPointer<SwitchRow> safeSshRow(sshRow);
+                       QPointer<ActionRow> safeCmdRow(cmdRow);
+                       sshRow->setOnToggled([safeSd, su, safeSshRow, safeCmdRow](bool on) {
+                         if (safeSd) safeSd->setUnitEnabled(su, on, true);
+                         if (safeSshRow) {
+                           safeSshRow->setSubtitle(on ? QStringLiteral("Accepting SSH connections")
+                                                      : QStringLiteral("Disabled"));
+                         }
+                         if (safeCmdRow) {
+                           safeCmdRow->setVisibleInLayout(on);
+                           relayoutAncestors(safeCmdRow);
+                         }
+                       });
+                     }
+                     if (hasSmb) {
+                       const QString smu = sh.value(QStringLiteral("smbUnit"), QStringLiteral("smb.service")).toString();
+                       const bool smbActive = sh.value(QStringLiteral("smbActive")).toBool();
+                       auto* smbRow = addSwitchRow(safeShareGroup, QStringLiteral("File sharing (SMB)"),
+                                                   smbActive ? QStringLiteral("Sharing folders over local network")
+                                                             : QStringLiteral("Disabled"),
+                                                   smbActive, {}, IconId::Share);
+                       QPointer<SwitchRow> safeSmbRow(smbRow);
+                       smbRow->setOnToggled([safeSd, smu, safeSmbRow](bool on) {
+                         if (safeSd) safeSd->setUnitEnabled(smu, on, true);
+                         if (safeSmbRow) {
+                           safeSmbRow->setSubtitle(on ? QStringLiteral("Sharing folders over local network")
+                                                      : QStringLiteral("Disabled"));
+                         }
+                       });
+                     }
+                   });
+
+  QObject::connect(upd, &UpdatesBridge::checkFinished, ctx.pageScope,
+                   [updAction, safeUpdRow](const QVariantMap& res) {
+                     updAction.setBusy(false, QStringLiteral("Checking…"), QStringLiteral("Check now"));
+                     if (!safeUpdRow) return;
+                     const int total = res.value(QStringLiteral("pkgCount")).toInt() +
+                                       res.value(QStringLiteral("flatpakCount")).toInt();
+                     safeUpdRow->setSubtitle(
+                         total > 0
+                             ? QStringLiteral("%1 update%2 available")
+                                   .arg(total)
+                                   .arg(total == 1 ? QString() : QStringLiteral("s"))
+                             : QStringLiteral("System is up to date"));
+                   });
 
   info->refreshAboutInfo();
+  sd->refreshHostname();
   sd->refreshTimedate();
+  sd->refreshLocale();
   sd->refreshSharing();
 }
 
-// Login Items Sub-Page
-void buildLoginItemsPage(FlexItem* root, PageContext& /*ctx*/) {
-  const QDir dir(QDir::homePath() + QStringLiteral("/.config/autostart"));
-  const QFileInfoList files = dir.exists()
-      ? dir.entryInfoList({QStringLiteral("*.desktop")}, QDir::Files | QDir::Readable, QDir::Name)
-      : QFileInfoList{};
-  if (files.isEmpty()) {
-    makeStatusCard(root, IconId::Power, QStringLiteral("No User Autostart Entries"),
-                   QStringLiteral("~/.config/autostart does not contain any desktop launchers."));
-  } else {
-    auto* g1 = makeGroup(root, QStringLiteral("Autostart Applications (~/.config/autostart)"));
-    for (const QFileInfo& fi : files) {
-      addValueRow(g1, fi.completeBaseName(), fi.fileName());
-    }
-  }
-
-  auto* svcGroup = makeGroup(root, QStringLiteral("Lerp User Services"));
-  addValueRow(svcGroup, QStringLiteral("lerp-settingsd.service"), QStringLiteral("Headless single-writer settings daemon"));
-  addValueRow(svcGroup, QStringLiteral("lerpkit-pool.service"), QStringLiteral("Pre-warmed C++23 app pool"));
-  addValueRow(svcGroup, QStringLiteral("xdg-desktop-portal-lerp"), QStringLiteral("XDG Settings v2, FileChooser & screen portal"));
-}
-
-// Configuration Health / Diagnostics Sub-Page
+// Date & Time Sub-Page
 void buildDiagnosticsPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* g1 = makeGroup(root, QStringLiteral("Settings Engine Status"));
