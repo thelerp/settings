@@ -1955,51 +1955,140 @@ void buildNetworkProxyPage(FlexItem* root, PageContext& ctx) {
 // VPN Page
 void buildVpnPage(FlexItem* root, PageContext& ctx) {
   auto* nm = ctx.backend->network();
+  QPointer<NetworkBridge> safeNm(nm);
+  QPointer<SettingsBackend> safeBe(ctx.backend);
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<QObject> scope(ctx.pageScope);
+
+  auto importBusy = std::make_shared<bool>(false);
+  auto importAction = makeSpinnerAction(QStringLiteral("Import from File…"));
+
+  auto startImport = [safeWin, safeBe, safeNm, scope, importBusy, importAction,
+                      showToast = ctx.showToast]() {
+    if (*importBusy || !safeWin || !safeBe) return;
+    FileChooserSpec spec;
+    spec.mode = FileChooserMode::OpenFile;
+    spec.title = QStringLiteral("Import VPN Profile");
+    spec.acceptLabel = QStringLiteral("Import");
+    spec.filters = {
+        {QStringLiteral("VPN Profiles (*.ovpn, *.conf)"),
+         {QStringLiteral("*.ovpn"), QStringLiteral("*.conf")}},
+        {QStringLiteral("OpenVPN (*.ovpn)"), {QStringLiteral("*.ovpn")}},
+        {QStringLiteral("WireGuard (*.conf)"), {QStringLiteral("*.conf")}},
+    };
+    spec.onAccept = [safeWin, safeBe, safeNm, scope, importBusy, importAction, showToast](
+                        const QStringList& paths) {
+      if (paths.isEmpty() || !safeBe) return;
+      const QString filePath = paths.first().trimmed();
+      if (filePath.isEmpty()) return;
+
+      const QString ext = QFileInfo(filePath).suffix().toLower();
+      const QString vpnType = (ext == QLatin1String("conf"))
+          ? QStringLiteral("wireguard")
+          : QStringLiteral("openvpn");
+
+      *importBusy = true;
+      if (scope) {
+        importAction.setBusy(true, QStringLiteral("Importing…"), QStringLiteral("Import from File…"));
+      }
+      if (safeWin && showToast) showToast(QStringLiteral("Importing VPN profile…"));
+
+      safeBe->importVpnFileAsync(
+          vpnType, filePath,
+          [safeWin, safeNm, scope, importBusy, importAction, showToast](bool ok, const QString& err) {
+            *importBusy = false;
+            if (scope) {
+              importAction.setBusy(false, QStringLiteral("Importing…"), QStringLiteral("Import from File…"));
+            }
+            if (ok) {
+              if (safeNm) safeNm->refreshVpnList();
+              if (safeWin && showToast) showToast(QStringLiteral("VPN profile imported"));
+            } else if (safeWin && showToast) {
+              showToast(err.isEmpty() ? QStringLiteral("Could not import VPN profile") : err);
+            }
+          });
+    };
+    showFileChooser(safeWin, spec);
+  };
+
+  importAction.button->setOnClick(startImport);
+
   auto* emptyCard = makeStatusCard(
       root, IconId::ShieldLock, QStringLiteral("No VPN configurations"),
-      QStringLiteral("Import WireGuard or OpenVPN profiles via NetworkManager to manage them here."));
+      QStringLiteral("Import a WireGuard (.conf) or OpenVPN (.ovpn) profile to manage it here."),
+      QStringLiteral("Import from File…"), startImport);
   emptyCard->setVisibleInLayout(false);
 
-  auto* vpnGroup = makeGroup(root, QStringLiteral("VPN Configurations"));
+  auto* vpnGroup = makeGroup(root, QStringLiteral("VPN Configurations"), importAction.container);
   addLoadingRow(vpnGroup, QStringLiteral("Loading VPN profiles…"));
 
-  QObject::connect(nm, &NetworkBridge::vpnListReady, ctx.pageScope, [vpnGroup, emptyCard, nm](const QVariantList& vpns) {
-    vpnGroup->clearRows();
-    if (vpns.isEmpty()) {
-      vpnGroup->setVisibleInLayout(false);
-      emptyCard->setVisibleInLayout(true);
-      return;
-    }
-    vpnGroup->setVisibleInLayout(true);
-    emptyCard->setVisibleInLayout(false);
-    for (const QVariant& v : vpns) {
-      const QVariantMap m = v.toMap();
-      const QString name = m.value(QStringLiteral("name")).toString();
-      const QString uuid = m.value(QStringLiteral("uuid")).toString();
-      const QString type = m.value(QStringLiteral("type")).toString();
-      const bool active = m.value(QStringLiteral("active")).toBool();
+  QPointer<PreferencesGroup> safeVpnGroup(vpnGroup);
+  QPointer<Card> safeEmptyCard(emptyCard);
 
-      auto* right = lerp::kit::ui::HStack()
-                        .align(FlexAlign::Center)
-                        .spacing(Tokens::Space::Sm)
-                        .children(
-                            lerp::kit::ui::Switch()
-                                .checked(active)
-                                .onToggled([nm, id = uuid.isEmpty() ? name : uuid](bool on) {
-                                  nm->activateConnection(id, on);
-                                }),
-                            lerp::kit::ui::Child(
-                                makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility,
-                                                 [nm, id = uuid.isEmpty() ? name : uuid]() {
-                                                   nm->deleteConnection(id);
-                                                 },
-                                                 Tokens::ControlSize::Sm),
-                                0.0))
-                        .get();
-      addActionRow(vpnGroup, name, type.isEmpty() ? QStringLiteral("VPN") : type, right, IconId::ShieldLock);
-    }
+  QObject::connect(
+      nm, &NetworkBridge::vpnListReady, ctx.pageScope,
+      [safeVpnGroup, safeEmptyCard, safeNm, safeWin, ctx](const QVariantList& vpns) mutable {
+        if (!safeVpnGroup || !safeEmptyCard) return;
+        safeVpnGroup->clearRows();
+        if (vpns.isEmpty()) {
+          safeVpnGroup->setVisibleInLayout(false);
+          safeEmptyCard->setVisibleInLayout(true);
+          return;
+        }
+        safeVpnGroup->setVisibleInLayout(true);
+        safeEmptyCard->setVisibleInLayout(false);
+        for (const QVariant& v : vpns) {
+          const QVariantMap m = v.toMap();
+          const QString name = m.value(QStringLiteral("name")).toString();
+          const QString uuid = m.value(QStringLiteral("uuid")).toString();
+          const QString type = m.value(QStringLiteral("type")).toString();
+          const bool active = m.value(QStringLiteral("active")).toBool();
+          const QString id = uuid.isEmpty() ? name : uuid;
+          const QString displayName = name.isEmpty() ? id : name;
+
+          auto* right = lerp::kit::ui::HStack()
+                            .align(FlexAlign::Center)
+                            .spacing(Tokens::Space::Sm)
+                            .children(
+                                lerp::kit::ui::Switch()
+                                    .checked(active)
+                                    .onToggled([safeNm, id](bool on) {
+                                      if (safeNm) safeNm->activateConnection(id, on);
+                                    }),
+                                lerp::kit::ui::Child(
+                                    makeActionButton(QStringLiteral("Details…"), ButtonVariant::Utility,
+                                                     [ctx, id, displayName, type, active]() mutable {
+                                                       showVpnDetailsModal(ctx, id, displayName, type, active);
+                                                     },
+                                                     Tokens::ControlSize::Sm),
+                                    0.0),
+                                lerp::kit::ui::Child(
+                                    makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility,
+                                                     [safeWin, safeNm, id, displayName, showToast = ctx.showToast]() {
+                                                       showDestructiveConfirmDialog(
+                                                           safeWin, IconId::Trash,
+                                                           QStringLiteral("Remove %1?").arg(displayName),
+                                                           QStringLiteral("This VPN configuration and its saved credentials will be permanently deleted."),
+                                                           QStringLiteral("Remove"),
+                                                           [safeWin, safeNm, id, displayName, showToast]() {
+                                                             if (safeNm) {
+                                                               safeNm->deleteConnection(id);
+                                                               if (safeWin && showToast) {
+                                                                 showToast(QStringLiteral("Removed %1").arg(displayName));
+                                                               }
+                                                             }
+                                                           });
+                                                     },
+                                                     Tokens::ControlSize::Sm),
+                                    0.0))
+                            .get();
+          addActionRow(safeVpnGroup, displayName, formatVpnType(type, {}), right, IconId::ShieldLock);
+        }
+      });
+
+  QObject::connect(nm, &NetworkBridge::networkChanged, ctx.pageScope, [safeNm]() {
+    if (safeNm) safeNm->refreshVpnList();
   });
-  QObject::connect(nm, &NetworkBridge::networkChanged, ctx.pageScope, [nm]() { nm->refreshVpnList(); });
   nm->refreshVpnList();
 }
 
