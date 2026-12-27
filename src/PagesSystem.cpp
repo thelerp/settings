@@ -2005,6 +2005,453 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
 }
 
 // Date & Time Sub-Page
+void buildDateTimePage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto* sd = be->systemd();
+  auto& bar = be->settings().bar();
+
+  QPointer<SystemdBridge> safeSd(sd);
+  QPointer<Window> safeWin(ctx.win);
+
+  auto cachedZones = std::make_shared<QStringList>();
+  auto currentTz = std::make_shared<QString>(SystemdBridge::readLocalTimezone());
+  auto pendingTzPicker = std::make_shared<bool>(false);
+
+  auto* syncGroup = makeGroup(root, QStringLiteral("Automatic Time & Time Zone"));
+  auto* ntpRow = addSwitchRow(syncGroup, QStringLiteral("Automatic Date & Time"),
+                              QStringLiteral("Synchronize system clock via NTP"), true,
+                              [safeSd](bool on) {
+                                if (safeSd) safeSd->setNtp(on);
+                              },
+                              IconId::Clock);
+
+  Label* tzValLbl = nullptr;
+  auto openTimezonePicker = [safeWin, safeSd, cachedZones, currentTz, pendingTzPicker]() {
+    if (!safeWin || !safeSd) return;
+    if (cachedZones->isEmpty()) {
+      *pendingTzPicker = true;
+      safeSd->refreshTimezones();
+      return;
+    }
+    QVector<SearchablePickerItem> items;
+    items.reserve(cachedZones->size());
+    for (const QString& tz : *cachedZones) {
+      items.push_back({
+          .id = tz,
+          .title = tz,
+          .subtitle = {},
+          .searchText = {},
+          .active = (tz == *currentTz),
+      });
+    }
+    showSearchablePickerModal(safeWin, {
+        .title = QStringLiteral("Select Time Zone"),
+        .placeholder = QStringLiteral("Search city or region (e.g. Europe/London)…"),
+        .emptyText = QStringLiteral("No matching time zones found."),
+        .activeTag = QStringLiteral("Current"),
+        .items = std::move(items),
+        .onPick = [safeSd](const SearchablePickerItem& picked) {
+          if (safeSd) safeSd->setTimezone(picked.id);
+        },
+    });
+  };
+
+  auto* tzRow = lerp::kit::ui::ActionRow(QStringLiteral("Time Zone"))
+                    .subtitle(QStringLiteral("Choose the regional time zone for this device"))
+                    .icon(IconId::Globe, ColorRole::TextMuted)
+                    .chevron(true)
+                    .suffix(lerp::kit::ui::Text(currentTz->isEmpty() ? QStringLiteral("Detecting…") : *currentTz)
+                                .fontSize(Tokens::Type::BodySm)
+                                .color(ColorRole::TextSecondary)
+                                .ref(tzValLbl))
+                    .onActivated(openTimezonePicker)
+                    .get();
+  syncGroup->addRow(tzRow);
+
+  auto* fmtGroup = makeGroup(root, QStringLiteral("Time Format & Calendar"));
+  auto syncingFmt = std::make_shared<bool>(false);
+  ToggleGroup* fmtToggle = nullptr;
+  auto* fmtRow = lerp::kit::ui::ActionRow(QStringLiteral("Time Format"))
+                     .subtitle(QStringLiteral("Choose 24-hour or 12-hour AM / PM display"))
+                     .icon(IconId::Clock, ColorRole::TextMuted)
+                     .suffix(lerp::kit::ui::ToggleGroup()
+                                 .options({QStringLiteral("24-hour"), QStringLiteral("AM / PM")})
+                                 .selectedIndex(bar.use24h.get() ? 0 : 1)
+                                 .onChanged([&bar, syncingFmt](const std::vector<int>& indices) {
+                                   if (*syncingFmt || indices.empty()) return;
+                                   bar.use24h.set(indices.front() == 0);
+                                 })
+                                 .ref(fmtToggle))
+                     .get();
+  fmtGroup->addRow(fmtRow);
+
+  QPointer<ToggleGroup> safeFmtToggle(fmtToggle);
+  bar.use24h.observe(ctx.pageScope, [safeFmtToggle, syncingFmt](bool is24h) {
+    if (!safeFmtToggle) return;
+    const int desired = is24h ? 0 : 1;
+    if (safeFmtToggle->selectedIndex() == desired) return;
+    *syncingFmt = true;
+    safeFmtToggle->setSelectedIndex(desired, true);
+    *syncingFmt = false;
+  });
+
+  fmtGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Week Starts on Monday"))
+          .subtitle(QStringLiteral("Use Monday as the first day of the week in calendars"))
+          .bindChecked(SettingsCore::bind(bar.weekStartsMonday, ctx.pageScope))
+          .get());
+
+  auto* clockGroup = makeGroup(root, QStringLiteral("Clock & Calendar"));
+  clockGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Weekday"))
+          .bindChecked(SettingsCore::bind(bar.showWeekDay, ctx.pageScope))
+          .get());
+  clockGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Date"))
+          .bindChecked(SettingsCore::bind(bar.showDate, ctx.pageScope))
+          .get());
+  clockGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Seconds"))
+          .bindChecked(SettingsCore::bind(bar.showSeconds, ctx.pageScope))
+          .get());
+  clockGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Week Numbers"))
+          .bindChecked(SettingsCore::bind(bar.showWeekNumbers, ctx.pageScope))
+          .get());
+
+  QPointer<SwitchRow> safeNtpRow(ntpRow);
+  QPointer<Label> safeTzLbl(tzValLbl);
+
+  QObject::connect(sd, &SystemdBridge::timedateReady, ctx.pageScope,
+                   [safeNtpRow, safeTzLbl, currentTz](const QVariantMap& td) {
+                     const bool avail = td.value(QStringLiteral("available"), true).toBool();
+                     if (auto* ntp = safeNtpRow.data()) {
+                       ntp->setEnabled(avail);
+                       ntp->setChecked(td.value(QStringLiteral("ntp"), true).toBool());
+                     }
+                     const QString tz = td.value(QStringLiteral("timezone")).toString().trimmed();
+                     if (!tz.isEmpty()) {
+                       *currentTz = tz;
+                       if (safeTzLbl) safeTzLbl->setText(tz);
+                     }
+                   });
+
+  QObject::connect(sd, &SystemdBridge::timedateChanged, ctx.pageScope, [safeSd]() {
+    if (safeSd) safeSd->refreshTimedate();
+  });
+
+  QObject::connect(sd, &SystemdBridge::timezonesReady, ctx.pageScope,
+                   [cachedZones, pendingTzPicker, openTimezonePicker](const QStringList& zones) {
+                     *cachedZones = zones;
+                     if (*pendingTzPicker) {
+                       *pendingTzPicker = false;
+                       if (!zones.isEmpty()) openTimezonePicker();
+                     }
+                   });
+
+  QObject::connect(sd, &SystemdBridge::operationFinished, ctx.pageScope,
+                   [safeSd, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (op != QLatin1String("setTimezone") && op != QLatin1String("setNtp")) return;
+                     if (ok && safeSd) safeSd->refreshTimedate();
+                     if (!toast) return;
+                     if (!ok) {
+                       toast(err.isEmpty() ? QStringLiteral("Could not update date & time") : err);
+                     } else if (op == QLatin1String("setTimezone")) {
+                       toast(QStringLiteral("Time zone updated"));
+                     }
+                   });
+
+  sd->refreshTimedate();
+  sd->refreshTimezones();
+}
+
+// Region & Language Sub-Page
+void buildRegionPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto* sd = be->systemd();
+  auto& sys = be->settings().system();
+
+  QPointer<SystemdBridge> safeSd(sd);
+
+  auto* langGroup = makeGroup(root, QStringLiteral("Language"));
+  const std::vector<QString> langLabels = {
+      QStringLiteral("System Default"), QStringLiteral("English"),
+      QStringLiteral("Русский"), QStringLiteral("Español"),
+  };
+  const std::vector<QString> langCodes = {
+      QStringLiteral("auto"), QStringLiteral("en"), QStringLiteral("ru"), QStringLiteral("es"),
+  };
+  const QString curLang = sys.language.get().isEmpty() ? QStringLiteral("auto") : sys.language.get();
+  int lIdx = 0;
+  for (int i = 0; i < static_cast<int>(langCodes.size()); ++i) {
+    if (langCodes[static_cast<std::size_t>(i)] == curLang) lIdx = i;
+  }
+  auto* langCombo = addComboRow(langGroup, QStringLiteral("Interface Language"),
+                                QStringLiteral("Preferred language for desktop interfaces"),
+                                langLabels, lIdx,
+                                [&sys, langCodes](int i) {
+                                  if (i >= 0 && i < static_cast<int>(langCodes.size())) {
+                                    sys.language.set(langCodes[static_cast<std::size_t>(i)]);
+                                  }
+                                },
+                                IconId::Globe);
+  QPointer<ComboRow> safeLangCombo(langCombo);
+  sys.language.observe(ctx.pageScope, [safeLangCombo, langCodes](const QString& cur) {
+    if (!safeLangCombo) return;
+    for (int i = 0; i < static_cast<int>(langCodes.size()); ++i) {
+      if (langCodes[static_cast<std::size_t>(i)] == cur) {
+        safeLangCombo->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
+
+  auto* localeGroup = makeGroup(root, QStringLiteral("System Locale"));
+  auto* curLocaleVal = addValueRow(localeGroup, QStringLiteral("Active Locale (LANG)"),
+                                   QStringLiteral("Reading…"),
+                                   QStringLiteral("Controls dates, numbers, sorting, and currency formats"),
+                                   IconId::Globe);
+
+  auto localeOptions = std::make_shared<std::vector<QString>>(std::vector<QString>{
+      QStringLiteral("en_US.UTF-8"),
+      QStringLiteral("en_GB.UTF-8"),
+      QStringLiteral("fr_FR.UTF-8"),
+      QStringLiteral("de_DE.UTF-8"),
+      QStringLiteral("es_ES.UTF-8"),
+      QStringLiteral("ar_DZ.UTF-8"),
+      QStringLiteral("ru_RU.UTF-8"),
+      QStringLiteral("ja_JP.UTF-8"),
+      QStringLiteral("zh_CN.UTF-8"),
+  });
+  auto syncingLocale = std::make_shared<bool>(false);
+
+  auto* localeCombo = addComboRow(localeGroup, QStringLiteral("System Locale"),
+                                  QStringLiteral("Changes apply to new sessions after signing out"),
+                                  *localeOptions, 0,
+                                  [safeSd, localeOptions, syncingLocale](int idx) {
+                                    if (*syncingLocale || !safeSd) return;
+                                    if (idx >= 0 && idx < static_cast<int>(localeOptions->size())) {
+                                      safeSd->setLocale((*localeOptions)[static_cast<std::size_t>(idx)]);
+                                    }
+                                  },
+                                  IconId::Globe);
+
+  QPointer<Label> safeCurLocaleVal(curLocaleVal);
+  QPointer<ComboRow> safeLocaleCombo(localeCombo);
+
+  QObject::connect(sd, &SystemdBridge::localeReady, ctx.pageScope,
+                   [safeCurLocaleVal, safeLocaleCombo, localeOptions, syncingLocale](const QVariantMap& info) {
+                     const QString lang = info.value(QStringLiteral("lang")).toString().trimmed();
+                     const QString src = info.value(QStringLiteral("source")).toString().trimmed();
+                     if (safeCurLocaleVal) {
+                       const QString display = lang.isEmpty() ? QStringLiteral("Not set") : lang;
+                       safeCurLocaleVal->setText(src.isEmpty() ? display
+                                                               : QStringLiteral("%1 (%2)").arg(display, src));
+                     }
+                     if (!safeLocaleCombo || lang.isEmpty()) return;
+
+                     int idx = -1;
+                     for (int i = 0; i < static_cast<int>(localeOptions->size()); ++i) {
+                       if ((*localeOptions)[static_cast<std::size_t>(i)] == lang) {
+                         idx = i;
+                         break;
+                       }
+                     }
+                     *syncingLocale = true;
+                     if (idx < 0) {
+                       localeOptions->insert(localeOptions->begin(), lang);
+                       safeLocaleCombo->setOptions(*localeOptions);
+                       idx = 0;
+                     }
+                     safeLocaleCombo->setSelectedIndex(idx);
+                     *syncingLocale = false;
+                   });
+
+  QObject::connect(sd, &SystemdBridge::localeChanged, ctx.pageScope, [safeSd]() {
+    if (safeSd) safeSd->refreshLocale();
+  });
+
+  QObject::connect(sd, &SystemdBridge::operationFinished, ctx.pageScope,
+                   [safeSd, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (op != QLatin1String("setLocale")) return;
+                     if (ok && safeSd) safeSd->refreshLocale();
+                     if (toast) {
+                       toast(ok ? QStringLiteral("System locale updated")
+                                : (err.isEmpty() ? QStringLiteral("Could not update system locale") : err));
+                     }
+                   });
+
+  sd->refreshLocale();
+}
+
+// Login Items Sub-Page
+void buildLoginItemsPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<Window> safeWin(ctx.win);
+
+  auto rebuildAutostart = std::make_shared<std::function<void()>>();
+
+  auto openAddAppModal = [safeWin, safeBe, rebuildAutostart, toast = ctx.showToast]() {
+    if (!safeWin || !safeBe) return;
+    const std::vector<InstalledAppInfo> apps = safeBe->installedApps();
+    const std::vector<AutostartEntry> existing = safeBe->autostartEntries();
+    QSet<QString> existingIds;
+    for (const AutostartEntry& e : existing) existingIds.insert(e.desktopId);
+
+    QHash<QString, InstalledAppInfo> appById;
+    appById.reserve(static_cast<qsizetype>(apps.size()));
+    QVector<SearchablePickerItem> items;
+    items.reserve(static_cast<qsizetype>(apps.size()));
+    for (const InstalledAppInfo& app : apps) {
+      appById.insert(app.desktopId, app);
+      items.push_back({
+          .id = app.desktopId,
+          .title = app.name,
+          .subtitle = app.comment.isEmpty() ? app.desktopId : app.comment,
+          .searchText = app.desktopId,
+          .active = existingIds.contains(app.desktopId),
+      });
+    }
+
+    std::weak_ptr<std::function<void()>> weakRebuild = rebuildAutostart;
+    showSearchablePickerModal(safeWin, {
+        .title = QStringLiteral("Add Autostart Application"),
+        .placeholder = QStringLiteral("Search installed applications…"),
+        .emptyText = QStringLiteral("No matching applications found."),
+        .activeTag = QStringLiteral("Added"),
+        .items = std::move(items),
+        .onPick = [safeBe, safeWin, appById = std::move(appById), weakRebuild, toast](
+                      const SearchablePickerItem& picked) {
+          if (!safeBe) return;
+          if (picked.active) {
+            if (safeWin && toast) {
+              toast(QStringLiteral("%1 is already in login items").arg(picked.title));
+            }
+            return;
+          }
+          const auto it = appById.constFind(picked.id);
+          if (it == appById.constEnd()) return;
+          const bool ok = safeBe->addAutostartApp(*it);
+          if (auto fn = weakRebuild.lock(); fn && *fn) (*fn)();
+          if (safeWin && toast) {
+            toast(ok ? QStringLiteral("Added %1 to login items").arg(it->name)
+                     : QStringLiteral("Could not add %1 to login items").arg(it->name));
+          }
+        },
+    });
+  };
+
+  auto* addAppBtn = makeActionButton(QStringLiteral("Add App…"), ButtonVariant::Utility,
+                                     openAddAppModal, Tokens::ControlSize::Sm);
+  auto* autoGroup = makeGroup(root, QStringLiteral("Autostart Applications"), addAppBtn);
+  QPointer<PreferencesGroup> safeAutoGroup(autoGroup);
+
+  std::weak_ptr<std::function<void()>> weakRebuild = rebuildAutostart;
+  *rebuildAutostart = [safeBe, safeWin, safeAutoGroup, weakRebuild, toast = ctx.showToast]() {
+    if (!safeBe || !safeAutoGroup) return;
+    safeAutoGroup->clearRows();
+    const std::vector<AutostartEntry> entries = safeBe->autostartEntries();
+    if (entries.empty()) {
+      addEmptyStatusRow(safeAutoGroup, IconId::Power, QStringLiteral("No Autostart Applications"),
+                        QStringLiteral("Applications added here will launch automatically when you sign in."));
+      return;
+    }
+    for (const AutostartEntry& entry : entries) {
+      const QString filePath = entry.filePath;
+      const QString appName = entry.name;
+      auto* row = addSwitchRow(safeAutoGroup, appName,
+                               entry.comment.isEmpty() ? entry.desktopId : entry.comment,
+                               entry.enabled, {}, IconId::Power);
+      QPointer<SwitchRow> safeRow(row);
+      row->setOnToggled([safeBe, safeWin, safeRow, filePath, toast](bool on) {
+        if (!safeBe) return;
+        if (!safeBe->setAutostartEnabled(filePath, on)) {
+          if (safeRow) safeRow->setChecked(!on);
+          if (safeWin && toast) toast(QStringLiteral("Could not update autostart entry"));
+        }
+      });
+      auto* removeBtn = makeActionButton(
+          QStringLiteral("Remove"), ButtonVariant::Utility,
+          [safeBe, safeWin, filePath, appName, weakRebuild, toast]() {
+            if (!safeBe) return;
+            const bool ok = safeBe->removeAutostartEntry(filePath);
+            if (auto fn = weakRebuild.lock(); fn && *fn) (*fn)();
+            if (safeWin && toast) {
+              toast(ok ? QStringLiteral("Removed %1 from login items").arg(appName)
+                       : QStringLiteral("Could not remove %1").arg(appName));
+            }
+          },
+          Tokens::ControlSize::Sm);
+      row->addSuffix(removeBtn);
+    }
+  };
+  (*rebuildAutostart)();
+
+  struct UserServiceRow {
+    QString unit;
+    QString description;
+    SemanticPillHandle pill;
+  };
+  auto services = std::make_shared<std::vector<UserServiceRow>>(std::vector<UserServiceRow>{
+      {QStringLiteral("lerp-settingsd.service"), QStringLiteral("Headless single-writer settings daemon"), {}},
+      {QStringLiteral("lerpkit-pool.service"), QStringLiteral("Pre-warmed C++23 application pool"), {}},
+      {QStringLiteral("lerp-shell.service"), QStringLiteral("Desktop shell, panel, dock, and overlays"), {}},
+  });
+
+  auto refreshServices = [safeBe, pageScope = QPointer<QObject>(ctx.pageScope), services]() {
+    if (!safeBe || !pageScope) return;
+    QStringList args{QStringLiteral("--user"), QStringLiteral("is-active")};
+    for (const auto& svc : *services) {
+      args.append(svc.unit);
+      updateSemanticPill(svc.pill, QStringLiteral("Checking…"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+    }
+
+    auto* proc = new QProcess(safeBe);
+    QObject::connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), pageScope,
+                     [proc, services](int, QProcess::ExitStatus) {
+                       const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+                       const QStringList states = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                       for (std::size_t i = 0; i < services->size(); ++i) {
+                         const QString raw = i < static_cast<std::size_t>(states.size())
+                                                 ? states[static_cast<qsizetype>(i)].trimmed().toLower()
+                                                 : QStringLiteral("inactive");
+                         if (raw == QLatin1String("active") || raw == QLatin1String("reloading")) {
+                           updateSemanticPill((*services)[i].pill,
+                                              QStringLiteral("Active"), ColorRole::SurfaceHigh, ColorRole::Success);
+                         } else if (raw == QLatin1String("activating") || raw == QLatin1String("deactivating")) {
+                           updateSemanticPill((*services)[i].pill,
+                                              QStringLiteral("Starting"), ColorRole::SurfaceHigh, ColorRole::Warning);
+                         } else if (raw == QLatin1String("failed")) {
+                           updateSemanticPill((*services)[i].pill,
+                                              QStringLiteral("Failed"), ColorRole::SurfaceHigh, ColorRole::Danger);
+                         } else {
+                           updateSemanticPill((*services)[i].pill,
+                                              QStringLiteral("Inactive"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+                         }
+                       }
+                     });
+    QObject::connect(proc, &QProcess::errorOccurred, pageScope, [services](QProcess::ProcessError) {
+      for (const auto& svc : *services) {
+        updateSemanticPill(svc.pill, QStringLiteral("Inactive"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+      }
+    });
+    QObject::connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), proc, &QObject::deleteLater);
+    QObject::connect(proc, &QProcess::errorOccurred, proc, &QObject::deleteLater);
+    proc->start(QStringLiteral("systemctl"), args);
+  };
+
+  auto* refreshSvcBtn = makeActionButton(QStringLiteral("Refresh"), ButtonVariant::Utility,
+                                         refreshServices, Tokens::ControlSize::Sm);
+  auto* svcGroup = makeGroup(root, QStringLiteral("Background User Services"), refreshSvcBtn);
+  for (auto& svc : *services) {
+    svc.pill = makeSemanticPill(QStringLiteral("Checking…"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+    addActionRow(svcGroup, svc.unit, svc.description, svc.pill.pill, IconId::Layers);
+  }
+  refreshServices();
+}
+
+// Configuration Health / Diagnostics Sub-Page
 void buildDiagnosticsPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* g1 = makeGroup(root, QStringLiteral("Settings Engine Status"));
