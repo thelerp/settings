@@ -3,21 +3,92 @@
 
 #include "PowerBridge.h"
 #include "PrintersBridge.h"
+#include "SystemInfo.h"
 #include "SystemTypes.hpp"
 
 #include <lerp/kit/UI.hpp>
 
+#include <QElapsedTimer>
+#include <QHash>
+#include <QPointer>
+#include <QTimer>
+
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace lerp::settings {
 using namespace lerp::kit;
 using namespace lerp::settings::ui;
 
+namespace {
+
+struct XkbLayoutEntry {
+  QString code;
+  QString description;
+};
+
+QStringList parseKbLayouts(const QString& raw) {
+  QStringList out;
+  const QStringList parts = raw.split(QLatin1Char(','), Qt::SkipEmptyParts);
+  for (const QString& part : parts) {
+    const QString code = part.trimmed();
+    if (!code.isEmpty() && !out.contains(code, Qt::CaseInsensitive)) {
+      out.append(code);
+    }
+  }
+  if (out.isEmpty()) out.append(QStringLiteral("us"));
+  return out;
+}
+
+QString extractKbOptionByPrefix(const QString& raw, QLatin1StringView prefix) {
+  const QStringList parts = raw.split(QLatin1Char(','), Qt::SkipEmptyParts);
+  for (const QString& part : parts) {
+    const QString tok = part.trimmed();
+    if (tok.startsWith(prefix)) return tok;
+  }
+  return {};
+}
+
+QString replaceKbOptionByPrefix(const QString& raw, QLatin1StringView prefix, const QString& replacement) {
+  QStringList kept;
+  const QStringList parts = raw.split(QLatin1Char(','), Qt::SkipEmptyParts);
+  for (const QString& part : parts) {
+    const QString tok = part.trimmed();
+    if (!tok.isEmpty() && !tok.startsWith(prefix)) {
+      kept.append(tok);
+    }
+  }
+  const QString clean = replacement.trimmed();
+  if (!clean.isEmpty()) kept.append(clean);
+  return kept.join(QLatin1Char(','));
+}
+
+QString sanitizePrinterQueueName(const QString& raw) {
+  QString out;
+  out.reserve(raw.size());
+  for (const QChar ch : raw.trimmed()) {
+    if (ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-') || ch == QLatin1Char('.')) {
+      out.append(ch);
+    } else if (ch.isSpace() && !out.isEmpty() && out.back() != QLatin1Char('_')) {
+      out.append(QLatin1Char('_'));
+    }
+  }
+  while (out.startsWith(QLatin1Char('.')) || out.startsWith(QLatin1Char('_'))) out.remove(0, 1);
+  while (out.endsWith(QLatin1Char('_'))) out.chop(1);
+  if (out.size() > 64) out.truncate(64);
+  return out;
+}
+
+} // namespace
+
 // Battery & Power Page
 void buildBatteryPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* pwr = be->power();
+  auto& sys = be->settings().system();
 
   // Battery ProgressBar card (visible only when a battery is installed)
   Label* batStateLbl = nullptr;
@@ -39,7 +110,7 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
                                       .color(ColorRole::TextSecondary)
                                       .ref(batPctLbl)),
                           lerp::kit::ui::ProgressBar(0.0)
-                              .barHeight(6.0)
+                              .barHeight(Tokens::Radius::Sm)
                               .ref(batBar))
                       .get();
 
@@ -53,7 +124,6 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
                      .get();
   root->addChild(acCard, 0.0);
 
-  // Power Mode Group
   auto* profGroup = makeGroup(root, QStringLiteral("Power Mode"));
 
   const std::vector<QString> profLabels = {
@@ -62,13 +132,14 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
   const std::vector<QString> profKeys = {
       QStringLiteral("power-saver"), QStringLiteral("balanced"), QStringLiteral("performance"),
   };
+  QPointer<PowerBridge> safePwr(pwr);
   auto* profRow = addComboRow(
       profGroup, QStringLiteral("Power profile"),
       QStringLiteral("Balance performance, acoustics, and power draw"),
       profLabels, 1,
-      [pwr, profKeys](int i) {
-        if (i >= 0 && i < static_cast<int>(profKeys.size())) {
-          pwr->setPowerProfile(profKeys[static_cast<std::size_t>(i)]);
+      [safePwr, profKeys](int i) {
+        if (safePwr && i >= 0 && i < static_cast<int>(profKeys.size())) {
+          safePwr->setPowerProfile(profKeys[static_cast<std::size_t>(i)]);
         }
       },
       IconId::Zap);
@@ -78,6 +149,49 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
           .subtitle(QStringLiteral("Prevent idle dimming and automatic sleep"))
           .bindChecked(SettingsCore::bind(be->settings().power().keepAwake, ctx.pageScope))
           .get());
+
+  auto* generalGroup = makeGroup(root, QStringLiteral("General"));
+  const std::vector<QString> pwrBtnLabels = {
+      QStringLiteral("Suspend"), QStringLiteral("Power Off"), QStringLiteral("Nothing"),
+  };
+  const std::vector<QString> pwrBtnKeys = {
+      QStringLiteral("suspend"), QStringLiteral("poweroff"), QStringLiteral("nothing"),
+  };
+  auto pwrBtnIndexFor = [&pwrBtnKeys](const QString& key) {
+    for (int i = 0; i < static_cast<int>(pwrBtnKeys.size()); ++i) {
+      if (pwrBtnKeys[static_cast<std::size_t>(i)].compare(key.trimmed(), Qt::CaseInsensitive) == 0) {
+        return i;
+      }
+    }
+    return 0;
+  };
+  QPointer<SettingsBackend> safeBe(be);
+  auto* pwrBtnRow = addComboRow(
+      generalGroup, QStringLiteral("Power Button Behavior"),
+      QStringLiteral("Action performed when pressing the hardware power button"),
+      pwrBtnLabels, pwrBtnIndexFor(sys.powerButtonAction.get()),
+      [safeBe, pwrBtnKeys](int i) {
+        if (auto* rawBe = safeBe.data(); rawBe && i >= 0 && i < static_cast<int>(pwrBtnKeys.size())) {
+          rawBe->settings().system().powerButtonAction.set(pwrBtnKeys[static_cast<std::size_t>(i)]);
+        }
+      },
+      IconId::Power);
+  QPointer<ComboRow> safePwrBtnRow(pwrBtnRow);
+  sys.powerButtonAction.observe(ctx.pageScope, [safePwrBtnRow, pwrBtnKeys](const QString& val) {
+    if (!safePwrBtnRow) return;
+    for (int i = 0; i < static_cast<int>(pwrBtnKeys.size()); ++i) {
+      if (pwrBtnKeys[static_cast<std::size_t>(i)].compare(val.trimmed(), Qt::CaseInsensitive) == 0) {
+        safePwrBtnRow->setSelectedIndex(i);
+        break;
+      }
+    }
+  });
+
+  addNavRow(generalGroup, QStringLiteral("Idle & Sleep Timers"),
+            QStringLiteral("Configure screen blanking, automatic lock, and sleep delays"), {},
+            IconId::Clock, [nav = ctx.navigate]() {
+              if (nav) nav(QStringLiteral("lockscreen"), {});
+            });
 
   // Battery-only display group (hidden on desktops without a battery)
   auto* batDisplayGroup = makeGroup(root, QStringLiteral("Battery Indicator"));
@@ -96,61 +210,77 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
       threshGroup, QStringLiteral("Charge limit"),
       QStringLiteral("Cap maximum battery charge to extend long-term battery health"),
       50, 100, 5, 80, QStringLiteral("%"), 0,
-      [pwr](double v) { pwr->setChargeThreshold(static_cast<int>(std::lround(v))); });
+      [safePwr](double v) {
+        if (safePwr) safePwr->setChargeThreshold(static_cast<int>(std::lround(v)));
+      });
 
-  // Game Mode Group
   auto* gameGroup = makeGroup(root, QStringLiteral("Game Mode"));
   gameGroup->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Game mode"))
           .subtitle(QStringLiteral("Reduce compositor overhead and silence background animations"))
           .icon(IconId::Gamepad, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(be->settings().system().gamingMode, ctx.pageScope))
+          .bindChecked(SettingsCore::bind(sys.gamingMode, ctx.pageScope))
           .get());
   gameGroup->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Automatic game mode"))
           .subtitle(QStringLiteral("Enable Game Mode automatically when a fullscreen game launches"))
-          .bindChecked(SettingsCore::bind(be->settings().system().gamingAuto, ctx.pageScope))
+          .bindChecked(SettingsCore::bind(sys.gamingAuto, ctx.pageScope))
           .get());
 
+  QPointer<Card> safeBatCard(batCard);
+  QPointer<Card> safeAcCard(acCard);
+  QPointer<Label> safeBatStateLbl(batStateLbl);
+  QPointer<Label> safeBatPctLbl(batPctLbl);
+  QPointer<ProgressBar> safeBatBar(batBar);
+  QPointer<PreferencesGroup> safeBatDisplayGroup(batDisplayGroup);
+  QPointer<PreferencesGroup> safeThreshGroup(threshGroup);
+  QPointer<SliderRow> safeThreshSlider(threshSlider);
+  QPointer<ComboRow> safeProfRow(profRow);
+
   QObject::connect(pwr, &PowerBridge::batteryStateReady, ctx.pageScope,
-                   [batCard, acCard, batStateLbl, batPctLbl, batBar,
-                    batDisplayGroup, threshGroup, threshSlider](const lerp::core::BatteryInfo& info) {
+                   [safeBatCard, safeAcCard, safeBatStateLbl, safeBatPctLbl, safeBatBar,
+                    safeBatDisplayGroup, safeThreshGroup, safeThreshSlider](const lerp::core::BatteryInfo& info) {
+                     if (!safeBatCard || !safeAcCard || !safeBatDisplayGroup || !safeThreshGroup) return;
                      const bool present = info.present;
-                     batCard->setVisibleInLayout(present);
-                     acCard->setVisibleInLayout(!present);
-                     batDisplayGroup->setVisibleInLayout(present);
+                     safeBatCard->setVisibleInLayout(present);
+                     safeAcCard->setVisibleInLayout(!present);
+                     safeBatDisplayGroup->setVisibleInLayout(present);
 
                      const int limVal = info.limit >= 0 ? info.limit : info.chargeEndThreshold;
                      const bool threshSup = present && (info.chargeThresholdSupported ||
                                                         (limVal >= 0 && !info.limitPath.isEmpty()));
-                     threshGroup->setVisibleInLayout(threshSup);
+                     safeThreshGroup->setVisibleInLayout(threshSup);
                      if (!present) return;
 
                      const int pct = info.percent;
-                     batStateLbl->setText(info.status.isEmpty() ? QStringLiteral("Battery") : info.status);
-                     batPctLbl->setText(QStringLiteral("%1%").arg(pct));
-                     batBar->setFraction(std::clamp(pct / 100.0, 0.0, 1.0));
-                     batBar->setColorRole(pct <= 20 ? ColorRole::Danger : ColorRole::Accent);
-
-                     if (threshSup) {
-                       threshSlider->setValue(std::clamp(limVal > 0 ? limVal : 80, 50, 100));
+                     if (safeBatStateLbl) {
+                       safeBatStateLbl->setText(info.status.isEmpty() ? QStringLiteral("Battery") : info.status);
+                     }
+                     if (safeBatPctLbl) safeBatPctLbl->setText(QStringLiteral("%1%").arg(pct));
+                     if (safeBatBar) {
+                       safeBatBar->setFraction(std::clamp(pct / 100.0, 0.0, 1.0));
+                       safeBatBar->setColorRole(pct <= 20 ? ColorRole::Danger : ColorRole::Accent);
+                     }
+                     if (threshSup && safeThreshSlider) {
+                       safeThreshSlider->setValue(std::clamp(limVal > 0 ? limVal : 80, 50, 100));
                      }
                    });
 
   QObject::connect(pwr, &PowerBridge::powerProfileInfoReady, ctx.pageScope,
-                   [profRow, profKeys](const lerp::core::PowerProfileInfo& info) {
+                   [safeProfRow, profKeys](const lerp::core::PowerProfileInfo& info) {
+                     auto* row = safeProfRow.data();
+                     if (!row) return;
                      const bool avail = info.available;
-                     profRow->comboBox()->setEnabled(avail);
-                     profRow->setEnabled(avail);
-                     profRow->setSubtitle(avail
-                                              ? QStringLiteral("Balance performance, acoustics, and power draw")
-                                              : QStringLiteral("Install power-profiles-daemon to switch system profiles"));
+                     row->setEnabled(avail);
+                     row->setSubtitle(avail
+                                          ? QStringLiteral("Balance performance, acoustics, and power draw")
+                                          : QStringLiteral("Install power-profiles-daemon to switch system profiles"));
                      const QString active = info.activeProfile.isEmpty()
                                                 ? QStringLiteral("balanced")
                                                 : info.activeProfile;
                      for (int i = 0; i < static_cast<int>(profKeys.size()); ++i) {
                        if (profKeys[static_cast<std::size_t>(i)] == active) {
-                         profRow->setSelectedIndex(i);
+                         row->setSelectedIndex(i);
                          break;
                        }
                      }
