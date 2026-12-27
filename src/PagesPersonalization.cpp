@@ -4,10 +4,14 @@
 #include <lerp/core/ReactiveSettings.hpp>
 #include <lerp/kit/UI.hpp>
 
+#include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QQuickPaintedItem>
+#include <QStandardPaths>
 #include <QTime>
 #include <QTimer>
 
@@ -447,7 +451,6 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
   for (const auto& c : *modeCards) modeRow->addChild(c.outer, 1.0);
   makeContentCard(root, modeRow, QStringLiteral("Interface theme"));
 
-  // Group 2: Native ColorRow for Accent color picker
   auto* styleGroup = makeGroup(root, QStringLiteral("Accent Color"));
   const QColor activeAccentColor = resolveColor(ColorRole::Accent);
 
@@ -489,7 +492,6 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
     syncThemeCards(m, dark);
   });
 
-  // Group 3: Global Typography (searchable O(1) VirtualList picker)
   auto* fontsGroup = makeGroup(root, QStringLiteral("Typography"));
   auto curSans = std::make_shared<QString>(be->currentSansFont());
   auto curSerif = std::make_shared<QString>(be->currentSerifFont());
@@ -543,7 +545,7 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
                     .hover(ColorRole::Surface)
                     .children(
                         lerp::kit::ui::Icon(IconId::Check)
-                            .iconSize(13.0)
+                            .iconSize(Tokens::Type::BodySm)
                             .color(ColorRole::Accent)
                             .visible(false)
                             .ref(r->checkIc),
@@ -566,11 +568,14 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
       return r;
     });
 
+    constexpr qreal kFontPopWidth = 300.0;
+    constexpr qreal kFontPopHeight = 380.0;
+
     auto* pop = lerp::kit::ui::VStack()
                     .bg(ColorRole::PopoverBg, Tokens::Radius::Card)
                     .padding(Tokens::Space::Md, Tokens::Space::Md)
                     .spacing(Tokens::Space::Sm)
-                    .fixedSize(300.0, 380.0)
+                    .fixedSize(kFontPopWidth, kFontPopHeight)
                     .children(
                         lerp::kit::ui::HStack()
                             .align(FlexAlign::Center)
@@ -621,11 +626,14 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
       }
     }
 
-    pop->setSize(QSizeF(300.0, 380.0));
+    pop->setSize(QSizeF(kFontPopWidth, kFontPopHeight));
     pop->relayout(true);
-    const QPointF anchor = anchorItem->mapToScene(QPointF(anchorItem->width() - 300.0, anchorItem->height() + Tokens::Space::Sm));
-    const qreal cx = std::clamp(anchor.x(), Tokens::Space::Md, std::max<qreal>(Tokens::Space::Md, win->width() - 312.0));
-    const qreal cy = std::clamp(anchor.y(), Tokens::Space::Md, std::max<qreal>(Tokens::Space::Md, win->height() - 392.0));
+    const QPointF anchor = anchorItem->mapToScene(QPointF(anchorItem->width() - kFontPopWidth,
+                                                          anchorItem->height() + Tokens::Space::Sm));
+    const qreal maxX = std::max<qreal>(Tokens::Space::Md, win->width() - kFontPopWidth - Tokens::Space::Md);
+    const qreal maxY = std::max<qreal>(Tokens::Space::Md, win->height() - kFontPopHeight - Tokens::Space::Md);
+    const qreal cx = std::clamp(anchor.x(), Tokens::Space::Md, maxX);
+    const qreal cy = std::clamp(anchor.y(), Tokens::Space::Md, maxY);
     win->showOverlay(pop, QPointF(cx, cy), false);
     if (activeIdx >= 0) list->scrollToIndex(activeIdx);
     search->focusInput();
@@ -684,7 +692,6 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
                      be->applyGlobalFonts(*curSans, *curSerif, *curMono);
                    });
 
-  // Group 4: Global Icon Pack & Cursor
   auto* iconsGroup = makeGroup(root, QStringLiteral("Icons & Pointer"));
 
   const QString curIcon = be->currentIconTheme();
@@ -755,7 +762,6 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
                 }
               });
 
-  // Group 5: Surfaces & Accessibility (on-demand two-way bindings via SettingsCore::bind)
   auto& glass = s.glass();
   auto& app = s.appearance();
   auto* surfaceGroup = makeGroup(root, QStringLiteral("Surfaces & Motion"));
@@ -770,20 +776,16 @@ void buildAppearancePage(FlexItem* root, PageContext& ctx) {
   auto opacityPct = SettingsCore::bindDebounced(glass.opacity, ctx.pageScope).map(
       [](double v) { return std::clamp(std::round(v * 100.0), 15.0, 90.0); },
       [](double v) { return std::round(std::clamp(v, 15.0, 90.0)) / 100.0; });
-  auto* opacityRow = lerp::kit::ui::SliderRow(QStringLiteral("Surface opacity"))
-                         .range(15, 90)
-                         .step(5)
-                         .decimals(0)
-                         .unitSuffix(QStringLiteral("%"))
-                         .sliderWidth(182.0)
-                         .enabled(glassEnabled)
-                         .bindValue(opacityPct)
-                         .get();
-  opacityRow->slider()->setEnabled(glass.enabled.get());
-  glass.enabled.observe(opacityRow, [opacityRow](bool on) {
-    opacityRow->slider()->setEnabled(on);
-  }, false);
-  surfaceGroup->addRow(opacityRow);
+  surfaceGroup->addRow(
+      lerp::kit::ui::SliderRow(QStringLiteral("Surface opacity"))
+          .range(15, 90)
+          .step(5)
+          .decimals(0)
+          .unitSuffix(QStringLiteral("%"))
+          .sliderWidth(kNativeSliderWidth)
+          .enabled(glassEnabled)
+          .bindValue(opacityPct)
+          .get());
 
   surfaceGroup->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("High contrast"))
@@ -822,7 +824,6 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
   }
   makeContentCard(root, heroImg);
 
-  // Wallpaper appearance group
   auto* toneGroup = makeGroup(root);
   const std::vector<QString> toneLabels = {
       QStringLiteral("Automatic"), QStringLiteral("Light"), QStringLiteral("Dark"), QStringLiteral("Dynamic"),
@@ -847,10 +848,55 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
               },
               IconId::Wallpaper);
 
-  // Pictures Section with Refresh button in headerSuffix & virtualized VirtualGrid
+  // Pictures Section with Add Picture, Choose Folder & Refresh buttons in headerSuffix
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  auto wallpaperChooserStartDir = [safeBe]() {
+    if (auto* rawBe = safeBe.data()) {
+      const QString customDir = rawBe->settings().bar().wallpaperDir.get().trimmed();
+      if (!customDir.isEmpty() && QFileInfo::exists(customDir)) return customDir;
+    }
+    const QString pics = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    return (!pics.isEmpty() && QFileInfo::exists(pics)) ? pics : QDir::homePath();
+  };
+
+  auto* addPicBtn = makeActionButton(QStringLiteral("Add Picture…"), ButtonVariant::Utility, {}, Tokens::ControlSize::Sm);
+  auto* chooseDirBtn = makeActionButton(
+      QStringLiteral("Choose Folder…"), ButtonVariant::Utility,
+      [safeWin, safeBe, wallpaperChooserStartDir, toast = ctx.showToast]() {
+        if (!safeWin || !safeBe) return;
+        FileChooserSpec spec;
+        spec.mode = FileChooserMode::OpenFolder;
+        spec.title = QStringLiteral("Choose Wallpaper Folder");
+        spec.acceptLabel = QStringLiteral("Select Folder");
+        spec.currentFolder = wallpaperChooserStartDir();
+        spec.onAccept = [safeBe, toast](const QStringList& paths) {
+          auto* rawBe = safeBe.data();
+          if (!rawBe || paths.isEmpty()) return;
+          const QString dir = QDir::cleanPath(paths.first().trimmed());
+          if (dir.isEmpty()) return;
+          rawBe->setCustomWallpaperDir(dir);
+          const QString base = QFileInfo(dir).fileName();
+          if (toast) toast(QStringLiteral("Wallpaper folder set to %1").arg(base.isEmpty() ? dir : base));
+        };
+        showFileChooser(safeWin, spec);
+      },
+      Tokens::ControlSize::Sm);
   auto* refreshBtn = makeActionButton(QStringLiteral("Refresh"), ButtonVariant::Utility,
-                                      [be]() { be->scanWallpapersAsync(); }, Tokens::ControlSize::Sm);
-  auto* galGroup = makeGroup(root, QStringLiteral("Pictures"), refreshBtn);
+                                      [safeBe]() {
+                                        if (safeBe) safeBe->scanWallpapersAsync();
+                                      },
+                                      Tokens::ControlSize::Sm);
+  auto* picHeaderActions = lerp::kit::ui::HStack()
+                               .align(FlexAlign::Center)
+                               .spacing(Tokens::Space::Xs)
+                               .children(lerp::kit::ui::Child(addPicBtn, 0.0),
+                                         lerp::kit::ui::Child(chooseDirBtn, 0.0),
+                                         lerp::kit::ui::Child(refreshBtn, 0.0))
+                               .get();
+  auto* galGroup = makeGroup(root, QStringLiteral("Pictures"), picHeaderActions);
 
   StatusPage* galEmpty = nullptr;
   constexpr qreal kTileW = 196.0;
@@ -911,6 +957,33 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
   };
 
   auto userPickedPtr = std::make_shared<bool>(false);
+  addPicBtn->setOnClick([safeWin, safeBe, safeScope, wallpaperChooserStartDir, activeWpPtr, userPickedPtr, updateAllTileVisuals]() {
+    if (!safeWin || !safeBe) return;
+    FileChooserSpec spec;
+    spec.mode = FileChooserMode::OpenFile;
+    spec.title = QStringLiteral("Add Wallpaper Picture");
+    spec.acceptLabel = QStringLiteral("Use Wallpaper");
+    spec.currentFolder = wallpaperChooserStartDir();
+    spec.filters = {
+        {QStringLiteral("Images"), {QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
+                                    QStringLiteral("*.webp"), QStringLiteral("*.avif"), QStringLiteral("*.bmp")}},
+        {QStringLiteral("All Files"), {QStringLiteral("*")}},
+    };
+    spec.onAccept = [safeBe, safeScope, activeWpPtr, userPickedPtr, updateAllTileVisuals](const QStringList& paths) {
+      auto* rawBe = safeBe.data();
+      if (!rawBe || paths.isEmpty()) return;
+      const QString path = paths.first().trimmed();
+      if (path.isEmpty()) return;
+      rawBe->applyWallpaper(path);
+      if (safeScope) {
+        *userPickedPtr = true;
+        *activeWpPtr = path;
+        updateAllTileVisuals();
+      }
+    };
+    showFileChooser(safeWin, spec);
+  });
+
   galGrid->setCellFactory([be, activeWpPtr, userPickedPtr, updateAllTileVisuals](QQuickItem* parent) -> std::unique_ptr<VirtualRow> {
     auto cell = std::make_unique<WallpaperTileCell>();
     cell->backend = be;
