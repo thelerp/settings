@@ -204,6 +204,27 @@ public:
   void setAppStreamMutedAsync(quint32 index, bool isInput, bool muted);
   void playTestSound(const QString& channel = QStringLiteral("both"));
 
+  // Apps & Default Apps
+  std::vector<InstalledAppInfo> installedApps() const;
+  void invalidateInstalledAppsCache();
+  std::vector<InstalledAppInfo> appsForCategory(const QString& category) const;
+  QString defaultAppForCategory(const QString& category) const;
+  void defaultAppsForCategoriesAsync(const QStringList& categories,
+                                     std::function<void(const QHash<QString, QString>&)> onReady);
+  void setDefaultAppAsync(const QString& category, const QString& desktopId,
+                          std::function<void(bool ok)> cb = {});
+
+  // Dock Pinned Apps
+  QStringList pinnedDockApps() const;
+  bool setPinnedDockApps(const QStringList& appIds);
+
+  // Autostart / Login Items
+  std::vector<AutostartEntry> autostartEntries() const;
+  bool setAutostartEnabled(const QString& filePath, bool enabled);
+  bool addAutostartApp(const InstalledAppInfo& app);
+  bool removeAutostartEntry(const QString& filePath);
+
+  // Network / VPN / Proxy / Hidden Wi-Fi
 signals:
   void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
   void monitorsReady();

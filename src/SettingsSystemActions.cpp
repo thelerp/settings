@@ -1675,5 +1675,319 @@ bool isAllowedVpnType(const QString& type) {
 } // namespace
 
 // Apps & Default Apps
+void SettingsBackend::invalidateInstalledAppsCache() {
+  m_appsScanned = false;
+  m_cachedApps.clear();
+  m_appsCacheTimer.invalidate();
+}
+
+std::vector<InstalledAppInfo> SettingsBackend::installedApps() const {
+  constexpr qint64 kAppsCacheTtlMs = 30'000;
+  if (m_appsScanned && m_appsCacheTimer.isValid() && m_appsCacheTimer.elapsed() < kAppsCacheTtlMs) {
+    return m_cachedApps;
+  }
+
+  const QStringList roots = {
+      xdgDataHome() + QStringLiteral("/applications"),
+      QStringLiteral("/usr/share/applications"),
+  };
+
+  std::set<std::string> seenIds;
+  std::vector<InstalledAppInfo> apps;
+
+  for (const QString& root : roots) {
+    QDir rootDir(root);
+    if (!rootDir.exists()) continue;
+    QDirIterator it(root, {QStringLiteral("*.desktop")}, QDir::Files | QDir::Readable,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+      const QString filePath = it.next();
+      QString rel = rootDir.relativeFilePath(filePath);
+      rel.replace(QLatin1Char('/'), QLatin1Char('-'));
+      const std::string idKey = rel.toStdString();
+      if (!seenIds.insert(idKey).second) continue;
+
+      DesktopEntryRaw raw;
+      if (!parseDesktopFile(filePath, raw)) continue;
+      if (raw.noDisplay || raw.hidden) continue;
+      if (!raw.type.isEmpty() && raw.type != QLatin1String("Application")) continue;
+      if (raw.name.isEmpty() || raw.exec.isEmpty()) continue;
+
+      InstalledAppInfo info;
+      info.desktopId = rel;
+      info.name = raw.name;
+      info.comment = raw.comment;
+      info.icon = raw.icon;
+      info.exec = raw.exec;
+      info.categories = raw.categories;
+      info.mimeTypes = raw.mimeTypes;
+      info.desktopPath = filePath;
+      apps.push_back(std::move(info));
+    }
+  }
+
+  std::sort(apps.begin(), apps.end(), [](const InstalledAppInfo& a, const InstalledAppInfo& b) {
+    const int cmp = QString::compare(a.name, b.name, Qt::CaseInsensitive);
+    if (cmp != 0) return cmp < 0;
+    return QString::compare(a.desktopId, b.desktopId, Qt::CaseInsensitive) < 0;
+  });
+
+  m_cachedApps = std::move(apps);
+  m_appsScanned = true;
+  m_appsCacheTimer.restart();
+  return m_cachedApps;
+}
+
+std::vector<InstalledAppInfo> SettingsBackend::appsForCategory(const QString& category) const {
+  const QString c = category.trimmed().toLower();
+  const QStringList wantMimes = mimeTypesForCategory(c);
+  if (wantMimes.isEmpty() && c != QLatin1String("terminal")) return {};
+
+  const auto all = installedApps();
+  std::vector<InstalledAppInfo> matched;
+  for (const auto& app : all) {
+    bool hit = false;
+    for (const QString& m : app.mimeTypes) {
+      if (wantMimes.contains(m, Qt::CaseInsensitive)) {
+        hit = true;
+        break;
+      }
+      if (c == QLatin1String("music") && m.startsWith(QLatin1String("audio/"), Qt::CaseInsensitive)) {
+        hit = true;
+        break;
+      }
+      if (c == QLatin1String("video") && m.startsWith(QLatin1String("video/"), Qt::CaseInsensitive)) {
+        hit = true;
+        break;
+      }
+      if (c == QLatin1String("photos") && m.startsWith(QLatin1String("image/"), Qt::CaseInsensitive)) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit && c == QLatin1String("terminal")) {
+      if (app.categories.contains(QStringLiteral("TerminalEmulator"), Qt::CaseInsensitive)) {
+        hit = true;
+      }
+    }
+    if (hit) matched.push_back(app);
+  }
+  return matched;
+}
+
+QString SettingsBackend::defaultAppForCategory(const QString& category) const {
+  const QString c = category.trimmed().toLower();
+  const QString termPref =
+      (c == QLatin1String("terminal")) ? settings().system().terminal.get().trimmed() : QString();
+  const std::vector<InstalledAppInfo> termApps =
+      (c == QLatin1String("terminal") && !termPref.isEmpty()) ? appsForCategory(c) : std::vector<InstalledAppInfo>{};
+  return resolveDefaultAppForCategory(c, xdgConfigHome(), xdgDataHome(), termPref, termApps);
+}
+
+void SettingsBackend::defaultAppsForCategoriesAsync(
+    const QStringList& categories, std::function<void(const QHash<QString, QString>&)> onReady) {
+  const QString cfgHome = xdgConfigHome();
+  const QString dataHome = xdgDataHome();
+  const bool wantTerminal = categories.contains(QStringLiteral("terminal"), Qt::CaseInsensitive);
+  const QString termPref = wantTerminal ? settings().system().terminal.get().trimmed() : QString();
+  const std::vector<InstalledAppInfo> termApps =
+      (wantTerminal && !termPref.isEmpty()) ? appsForCategory(QStringLiteral("terminal"))
+                                            : std::vector<InstalledAppInfo>{};
+
+  runAsync(
+      [categories, cfgHome, dataHome, termPref, termApps]() {
+        QHash<QString, QString> defaults;
+        for (const QString& rawCat : categories) {
+          const QString c = rawCat.trimmed().toLower();
+          if (c.isEmpty()) continue;
+          defaults.insert(c, resolveDefaultAppForCategory(c, cfgHome, dataHome, termPref, termApps));
+        }
+        return defaults;
+      },
+      [onReady = std::move(onReady)](SettingsBackend*, const QHash<QString, QString>& defaults) {
+        if (onReady) onReady(defaults);
+      });
+}
+
+void SettingsBackend::setDefaultAppAsync(const QString& category, const QString& desktopId,
+                                         std::function<void(bool ok)> cb) {
+  const QString c = category.trimmed().toLower();
+  const QString id = desktopId.trimmed();
+  const QStringList mimes = mimeTypesForCategory(c);
+  if (mimes.isEmpty() || id.isEmpty() || id.startsWith(QLatin1Char('-')) ||
+      !id.endsWith(QLatin1String(".desktop")) || hasControlChars(id) ||
+      id.contains(QLatin1Char('/')) || id.contains(QStringLiteral(".."))) {
+    if (cb) cb(false);
+    return;
+  }
+
+  QString resolvedTerminalBin;
+  if (c == QLatin1String("terminal")) {
+    for (const auto& app : appsForCategory(c)) {
+      if (app.desktopId == id) {
+        const QStringList parts = QProcess::splitCommand(app.exec);
+        if (!parts.isEmpty()) {
+          resolvedTerminalBin = QFileInfo(parts.first()).fileName();
+        }
+        break;
+      }
+    }
+  }
+
+  runAsync(
+      [id, mimes]() {
+        bool allOk = true;
+        for (const QString& mime : mimes) {
+          const ProcessResult res =
+              runProcessSync(QStringLiteral("xdg-mime"), {QStringLiteral("default"), id, mime}, 4000);
+          if (!res.ok()) allOk = false;
+        }
+        return allOk;
+      },
+      [c, resolvedTerminalBin, cb = std::move(cb)](SettingsBackend* self, bool allOk) {
+        if (allOk && c == QLatin1String("terminal") && !resolvedTerminalBin.isEmpty()) {
+          self->settings().system().terminal.set(resolvedTerminalBin);
+        }
+        if (cb) cb(allOk);
+      });
+}
+
+// Dock Pinned Apps
+QStringList SettingsBackend::pinnedDockApps() const {
+  QStringList out;
+  QFile file(configDirectory() + QStringLiteral("/dock-pins.json"));
+  if (!file.open(QIODevice::ReadOnly)) return out;
+  const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+  if (!doc.isArray()) return out;
+  for (const QJsonValue& val : doc.array()) {
+    const QString raw = val.toString().trimmed();
+    if (!raw.isEmpty()) out.append(raw);
+  }
+  return out;
+}
+
+bool SettingsBackend::setPinnedDockApps(const QStringList& appIds) {
+  QStringList canonical;
+  std::set<std::string> seen;
+  for (const QString& raw : appIds) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty() || hasControlChars(trimmed)) continue;
+    if (seen.insert(trimmed.toLower().toStdString()).second) {
+      canonical.append(trimmed);
+    }
+  }
+
+  const QString pinsPath = configDirectory() + QStringLiteral("/dock-pins.json");
+  QDir().mkpath(QFileInfo(pinsPath).absolutePath());
+  QJsonArray arr;
+  for (const QString& id : canonical) arr.push_back(id);
+  const QByteArray payload = QJsonDocument(arr).toJson(QJsonDocument::Indented);
+  return writeAtomicBytes(pinsPath, payload);
+}
+
+// Autostart / Login Items
+std::vector<AutostartEntry> SettingsBackend::autostartEntries() const {
+  std::vector<AutostartEntry> entries;
+  const QDir dir(autostartDirPath());
+  if (!dir.exists()) return entries;
+
+  const QFileInfoList files =
+      dir.entryInfoList({QStringLiteral("*.desktop")}, QDir::Files | QDir::Readable, QDir::Name);
+  for (const QFileInfo& fi : files) {
+    DesktopEntryRaw raw;
+    if (!parseDesktopFile(fi.absoluteFilePath(), raw)) continue;
+    AutostartEntry e;
+    e.filePath = fi.absoluteFilePath();
+    e.desktopId = fi.fileName();
+    e.name = raw.name.isEmpty() ? fi.completeBaseName() : raw.name;
+    e.comment = raw.comment;
+    e.exec = raw.exec;
+    e.enabled = !raw.hidden && (!raw.hasGnomeAutostart || raw.gnomeAutostartEnabled);
+    entries.push_back(std::move(e));
+  }
+
+  std::sort(entries.begin(), entries.end(), [](const AutostartEntry& a, const AutostartEntry& b) {
+    return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
+  });
+  return entries;
+}
+
+bool SettingsBackend::setAutostartEnabled(const QString& filePath, bool enabled) {
+  const QString dirPath = autostartDirPath();
+  if (!filePath.endsWith(QLatin1String(".desktop")) || !isPathInsideDirectory(filePath, dirPath)) {
+    return false;
+  }
+  const QFileInfo fi(filePath);
+  if (fi.isSymLink() || !fi.exists() || !fi.isFile()) return false;
+  const QString canonDir = QFileInfo(dirPath).canonicalFilePath();
+  const QString canonFile = fi.canonicalFilePath();
+  if (canonDir.isEmpty() || canonFile.isEmpty() ||
+      !canonFile.startsWith(canonDir + QLatin1Char('/'))) {
+    return false;
+  }
+
+  QFile inFile(canonFile);
+  if (!inFile.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+  const QString content = QString::fromUtf8(inFile.readAll());
+  inFile.close();
+
+  const QByteArray updated = rewriteDesktopAutostartFlags(content, enabled).toUtf8();
+  return writeAtomicBytes(canonFile, updated);
+}
+
+bool SettingsBackend::addAutostartApp(const InstalledAppInfo& app) {
+  const QString dirPath = autostartDirPath();
+  if (!QDir().mkpath(dirPath)) return false;
+
+  QString safeId = QFileInfo(app.desktopId).fileName().trimmed();
+  if (safeId.isEmpty() || hasControlChars(safeId) || safeId.contains(QStringLiteral(".."))) {
+    QString fallback = QFileInfo(app.name).fileName().trimmed().toLower();
+    fallback.replace(QLatin1Char(' '), QLatin1Char('-'));
+    safeId = fallback;
+  }
+  if (safeId.isEmpty() || safeId == QLatin1String(".") || safeId == QLatin1String("..") ||
+      safeId.contains(QStringLiteral("..")) || safeId.contains(QLatin1Char('/')) ||
+      hasControlChars(safeId)) {
+    return false;
+  }
+  if (!safeId.endsWith(QLatin1String(".desktop"))) safeId += QStringLiteral(".desktop");
+
+  const QString dstPath = dirPath + QLatin1Char('/') + safeId;
+  if (!isPathInsideDirectory(dstPath, dirPath)) return false;
+
+  QString content;
+  if (!app.desktopPath.isEmpty() && QFileInfo::exists(app.desktopPath)) {
+    QFile src(app.desktopPath);
+    if (src.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      content = QString::fromUtf8(src.readAll());
+    }
+  }
+  if (content.isEmpty()) {
+    if (app.name.isEmpty() || app.exec.isEmpty() || hasControlChars(app.name) ||
+        hasControlChars(app.exec) || hasControlChars(app.comment) || hasControlChars(app.icon)) {
+      return false;
+    }
+    QStringList lines;
+    lines << QStringLiteral("[Desktop Entry]")
+          << QStringLiteral("Type=Application")
+          << QStringLiteral("Name=%1").arg(app.name)
+          << QStringLiteral("Exec=%1").arg(app.exec);
+    if (!app.comment.isEmpty()) lines << QStringLiteral("Comment=%1").arg(app.comment);
+    if (!app.icon.isEmpty()) lines << QStringLiteral("Icon=%1").arg(app.icon);
+    content = lines.join(QLatin1Char('\n'));
+  }
+
+  const QByteArray payload = rewriteDesktopAutostartFlags(content, true).toUtf8();
+  return writeAtomicBytes(dstPath, payload);
+}
+
+bool SettingsBackend::removeAutostartEntry(const QString& filePath) {
+  if (!filePath.endsWith(QLatin1String(".desktop")) || !isPathInsideDirectory(filePath, autostartDirPath())) {
+    return false;
+  }
+  return QFile::remove(filePath);
+}
+
+// Network / VPN / Proxy / Hidden Wi-Fi
 
 } // namespace lerp::settings
