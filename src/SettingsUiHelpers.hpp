@@ -7,17 +7,28 @@
 #include <QQuickWindow>
 #include <QRectF>
 #include <QString>
+#include <QVector>
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace lerp::settings::ui {
 
 using namespace lerp::kit;
 
-// Physical-pixel snapping helpers for custom QQuickPaintedItem canvases (HiDPI / 1.5x safe).
+inline constexpr qreal kComboDefaultWidth = 176.0;
+inline constexpr qreal kNativeSliderWidth = 182.0;
+inline constexpr qreal kFormattedSliderWidth = 182.0;
+inline constexpr qreal kSliderValueLabelWidth = 56.0;
+inline constexpr qreal kModalMinHeight = Tokens::ControlSize::HeaderTall * 2.5;
+inline constexpr qreal kPickerDefaultWidth = 440.0;
+inline constexpr qreal kPickerDefaultListHeight = 320.0;
+
+// Physical-pixel snapping for custom QQuickPaintedItem canvases (HiDPI / 1.5x safe).
 [[nodiscard]] inline qreal itemDpr(const QQuickItem* item) noexcept {
   if (item && item->window()) {
     const qreal dpr = item->window()->devicePixelRatio();
@@ -38,7 +49,25 @@ using namespace lerp::kit;
   return QRectF(x1, y1, std::max<qreal>(0.0, x2 - x1), std::max<qreal>(0.0, y2 - y1));
 }
 
-// Native LerpKit PreferencesGroup builder with optional header suffix control & description.
+[[nodiscard]] inline QString stripDesktopSuffix(const QString& id) {
+  const QString trimmed = id.trimmed();
+  if (trimmed.endsWith(QLatin1String(".desktop"), Qt::CaseInsensitive)) {
+    return trimmed.chopped(8);
+  }
+  return trimmed;
+}
+
+inline void relayoutAncestors(QQuickItem* item) {
+  if (!item) return;
+  if (auto* fl = qobject_cast<FlexItem*>(item)) fl->markLayoutDirty();
+  for (QQuickItem* p = item->parentItem(); p != nullptr; p = p->parentItem()) {
+    if (auto* fl = qobject_cast<FlexItem*>(p)) fl->markLayoutDirty();
+  }
+  if (auto* win = qobject_cast<Window*>(item->window())) {
+    win->relayoutIfDirty(false);
+  }
+}
+
 inline PreferencesGroup* makeGroup(FlexItem* parent, const QString& title = {},
                                    QQuickItem* headerSuffix = nullptr,
                                    const QString& description = {}) {
@@ -52,7 +81,6 @@ inline PreferencesGroup* makeGroup(FlexItem* parent, const QString& title = {},
   return group;
 }
 
-// Native elevated Card (Radius::Card = 14dp) wrapping a custom body widget.
 inline Card* makeContentCard(FlexItem* parent, QQuickItem* body, const QString& title = {}) {
   auto* card = lerp::kit::ui::Card(title)
                    .also([body](Card* c) {
@@ -63,9 +91,9 @@ inline Card* makeContentCard(FlexItem* parent, QQuickItem* body, const QString& 
   return card;
 }
 
-// Rounded icon box used on Hero cards (System About, etc.).
+// Rounded icon tile used on hero cards (About, App Details, etc.).
 inline FlexItem* makeHeroIconBox(IconId icon, qreal boxSize = Tokens::ControlSize::HeroBtn,
-                                 qreal iconPx = 18.0) {
+                                 qreal iconPx = Tokens::Type::TitleLg) {
   return lerp::kit::ui::HStack()
       .bg(ColorRole::SurfaceHigh, Tokens::Radius::Lg)
       .fixedSize(boxSize, boxSize)
@@ -78,7 +106,6 @@ inline FlexItem* makeHeroIconBox(IconId icon, qreal boxSize = Tokens::ControlSiz
       .get();
 }
 
-// ActionRow helper attached to a PreferencesGroup.
 inline ActionRow* addActionRow(PreferencesGroup* group, const QString& title,
                                const QString& subtitle = {}, QQuickItem* suffix = nullptr,
                                IconId icon = IconId::None) {
@@ -93,7 +120,6 @@ inline ActionRow* addActionRow(PreferencesGroup* group, const QString& title,
   return row;
 }
 
-// Native SwitchRow attached to a PreferencesGroup.
 inline SwitchRow* addSwitchRow(PreferencesGroup* group, const QString& title,
                                const QString& subtitle, bool initial,
                                std::function<void(bool)> onToggled,
@@ -110,11 +136,10 @@ inline SwitchRow* addSwitchRow(PreferencesGroup* group, const QString& title,
   return row;
 }
 
-// Native ComboRow attached to a PreferencesGroup (uniform 176dp pill unless explicit width passed).
 inline ComboRow* addComboRow(PreferencesGroup* group, const QString& title,
                              const QString& subtitle, const std::vector<QString>& options,
                              int initialIdx, std::function<void(int)> onChanged,
-                             IconId icon = IconId::None, qreal comboWidth = 176.0) {
+                             IconId icon = IconId::None, qreal comboWidth = kComboDefaultWidth) {
   auto* row = lerp::kit::ui::ComboRow(title)
                   .comboWidth(comboWidth)
                   .options(options)
@@ -129,7 +154,7 @@ inline ComboRow* addComboRow(PreferencesGroup* group, const QString& title,
   return row;
 }
 
-// Native SliderRow attached to a PreferencesGroup (for numeric readouts with short unit suffix).
+// Numeric slider row with unit suffix.
 inline SliderRow* addNativeSliderRow(PreferencesGroup* group, const QString& title,
                                      const QString& subtitle, double minVal, double maxVal,
                                      double step, double initial, const QString& unitSuffix,
@@ -140,14 +165,13 @@ inline SliderRow* addNativeSliderRow(PreferencesGroup* group, const QString& tit
                   .step(step)
                   .decimals(decimals)
                   .unitSuffix(unitSuffix)
-                  .sliderWidth(182.0)
+                  .sliderWidth(kNativeSliderWidth)
                   .value(initial)
                   .onValueChanged(std::move(onChanged))
                   .enabled(enabled)
                   .also([&](SliderRow* r) {
                     if (!subtitle.isEmpty()) r->setSubtitle(subtitle);
                     if (icon != IconId::None) r->setIcon(icon, ColorRole::TextMuted);
-                    r->slider()->setEnabled(enabled);
                   })
                   .get();
   group->addRow(row);
@@ -155,19 +179,22 @@ inline SliderRow* addNativeSliderRow(PreferencesGroup* group, const QString& tit
 }
 
 struct SliderHandle {
-  Slider* slider = nullptr;
-  Label* label = nullptr;
-  ActionRow* row = nullptr;
+  QPointer<Slider> slider;
+  QPointer<Label> valueLabel;
+  QPointer<ActionRow> row;
   std::function<QString(double)> fmt;
 
   void setValue(double v) const {
     if (slider) slider->setValue(v);
-    if (label) label->setText(fmt ? fmt(v) : QString::number(v));
+    if (valueLabel) valueLabel->setText(fmt ? fmt(v) : QString::number(v));
   }
 
   void setEnabled(bool on) const {
-    if (slider) slider->setEnabled(on);
-    if (row) row->setEnabled(on);
+    if (row) {
+      row->setEnabled(on);
+    } else if (slider) {
+      slider->setEnabled(on);
+    }
   }
 };
 
@@ -185,14 +212,13 @@ inline SliderHandle addFormattedSliderRow(PreferencesGroup* group, const QString
 
   auto* slCol = lerp::kit::ui::VStack()
                     .spacing(Tokens::Space::Xs)
-                    .fixedWidth(182.0)
+                    .fixedWidth(kFormattedSliderWidth)
                     .children(
                         lerp::kit::ui::Slider()
                             .range(minVal, maxVal)
                             .step(step)
                             .value(initial)
-                            .enabled(enabled)
-                            .width(182.0)
+                            .width(kFormattedSliderWidth)
                             .ref(sl),
                         lerp::kit::ui::When(hasEnds, [&]() {
                           return lerp::kit::ui::HStack().children(
@@ -216,12 +242,13 @@ inline SliderHandle addFormattedSliderRow(PreferencesGroup* group, const QString
                             .font(Tokens::Type::BodySm, QFont::Medium)
                             .color(ColorRole::TextSecondary)
                             .align(TextAlign::End)
-                            .also([](Label* l) { l->setFixedWidth(56.0); })
+                            .also([](Label* l) { l->setFixedWidth(kSliderValueLabelWidth); })
                             .ref(valLbl))
                     .get();
 
-  sl->setOnValueChanged([valLbl, fmtFn, cb = std::move(onChanged)](double v) {
-    valLbl->setText(fmtFn ? fmtFn(v) : QString::number(v));
+  QPointer<Label> safeValLbl(valLbl);
+  sl->setOnValueChanged([safeValLbl, fmtFn, cb = std::move(onChanged)](double v) {
+    if (safeValLbl) safeValLbl->setText(fmtFn ? fmtFn(v) : QString::number(v));
     if (cb) cb(v);
   });
 
@@ -230,7 +257,7 @@ inline SliderHandle addFormattedSliderRow(PreferencesGroup* group, const QString
   return {sl, valLbl, row, std::move(fmtFn)};
 }
 
-// Read-only key/value ActionRow (sans-serif UI typography).
+// Read-only key/value row.
 inline Label* addValueRow(PreferencesGroup* group, const QString& title, const QString& value,
                           const QString& subtitle = {}, IconId icon = IconId::None) {
   auto* v = lerp::kit::ui::Text(value.isEmpty() ? QStringLiteral("—") : value)
@@ -243,7 +270,7 @@ inline Label* addValueRow(PreferencesGroup* group, const QString& title, const Q
   return v;
 }
 
-// Navigation drill-down ActionRow with native chevron & click handler.
+// Drill-down navigation row with trailing chevron.
 inline ActionRow* addNavRow(PreferencesGroup* group, const QString& title, const QString& subtitle,
                             const QString& trailingText, IconId icon, std::function<void()> onClick) {
   auto* row = lerp::kit::ui::ActionRow(title)
@@ -264,15 +291,14 @@ inline ActionRow* addNavRow(PreferencesGroup* group, const QString& title, const
   return row;
 }
 
-// Loading placeholder ActionRow with live Spinner.
+// Loading placeholder row with spinner.
 inline ActionRow* addLoadingRow(PreferencesGroup* group, const QString& text) {
-  auto* sp = lerp::kit::ui::Spinner(16.0).color(ColorRole::TextMuted).get();
+  auto* sp = lerp::kit::ui::Spinner(Tokens::Type::Title).color(ColorRole::TextMuted).get();
   auto* row = lerp::kit::ui::ActionRow(text).prefix(sp).get();
   group->addRow(row);
   return row;
 }
 
-// Full-row destructive or suggested ButtonRow attached to a PreferencesGroup.
 inline ButtonRow* addButtonRow(PreferencesGroup* group, const QString& title, RowTone tone,
                                std::function<void()> onActivated,
                                IconId startIcon = IconId::None) {
@@ -287,12 +313,31 @@ inline ButtonRow* addButtonRow(PreferencesGroup* group, const QString& title, Ro
   return row;
 }
 
-inline FlexItem* makeStatusPill(const QString& text, ColorRole bg = ColorRole::SurfaceHigh,
-                                ColorRole fg = ColorRole::TextMuted) {
+struct SemanticPillHandle {
+  QPointer<FlexItem> pill;
+  QPointer<Label> label;
+};
+
+inline SemanticPillHandle makeSemanticPill(const QString& text, ColorRole bg, ColorRole fg) {
   auto badge = lerp::kit::makeBadge(text, bg, fg, Tokens::Radius::Pill);
   badge.root->setPadding(Tokens::Space::Xs, Tokens::Space::Md);
   badge.label->setFontSize(Tokens::Type::Label);
-  return badge.root;
+  return {badge.root, badge.label};
+}
+
+inline void updateSemanticPill(const SemanticPillHandle& h, const QString& text,
+                               ColorRole bg, ColorRole fg) {
+  if (h.pill) h.pill->setBackgroundRole(bg);
+  if (h.label) {
+    h.label->setText(text);
+    h.label->setColorRole(fg);
+  }
+  if (h.pill) relayoutAncestors(h.pill);
+}
+
+inline FlexItem* makeStatusPill(const QString& text, ColorRole bg = ColorRole::SurfaceHigh,
+                                ColorRole fg = ColorRole::TextMuted) {
+  return makeSemanticPill(text, bg, fg).pill;
 }
 
 inline Button* makeActionButton(const QString& text, ButtonVariant variant, std::function<void()> cb,
@@ -306,7 +351,7 @@ inline Button* makeActionButton(const QString& text, ButtonVariant variant, std:
       .get();
 }
 
-// Compact StatusPage empty state embedded cleanly inside a PreferencesGroup.
+// Compact empty-state row inside a PreferencesGroup.
 inline StatusPage* addEmptyStatusRow(PreferencesGroup* group, IconId icon, const QString& title,
                                      const QString& description = {}) {
   auto* sp = lerp::kit::ui::StatusPage(title)
@@ -320,7 +365,7 @@ inline StatusPage* addEmptyStatusRow(PreferencesGroup* group, IconId icon, const
   return sp;
 }
 
-// Native Card wrapping a compact StatusPage for empty / disabled states.
+// Card wrapping a compact StatusPage for empty or disabled states.
 inline Card* makeStatusCard(FlexItem* parent, IconId icon, const QString& title,
                             const QString& description, const QString& ctaLabel = {},
                             std::function<void()> onCta = {}) {
@@ -335,18 +380,7 @@ inline Card* makeStatusCard(FlexItem* parent, IconId icon, const QString& title,
   return makeContentCard(parent, sp);
 }
 
-inline void relayoutAncestors(QQuickItem* item) {
-  if (!item) return;
-  if (auto* fl = qobject_cast<FlexItem*>(item)) fl->markLayoutDirty();
-  for (QQuickItem* p = item->parentItem(); p != nullptr; p = p->parentItem()) {
-    if (auto* fl = qobject_cast<FlexItem*>(p)) fl->markLayoutDirty();
-  }
-  if (auto* win = qobject_cast<Window*>(item->window())) {
-    win->relayoutIfDirty(false);
-  }
-}
-
-// Deduplicated Spinner + Action Button cluster with proper parent FlexItem relayout on toggle.
+// Inline spinner + action button pair that relayouts its ancestors on busy toggle.
 struct SpinnerActionHandle {
   QPointer<FlexItem> container;
   QPointer<Spinner> spinner;
@@ -375,13 +409,319 @@ inline SpinnerActionHandle makeSpinnerAction(const QString& label,
                    .align(FlexAlign::Center)
                    .spacing(Tokens::Space::Sm)
                    .children(
-                       lerp::kit::ui::Spinner(14.0)
+                       lerp::kit::ui::Spinner(Tokens::Type::Body)
                            .spinning(false)
                            .visible(false)
                            .ref(sp),
                        lerp::kit::ui::Child(btn, 0.0))
                    .get();
   return {wrap, sp, btn};
+}
+
+// Compact Up / Down / optional Remove action suffix for reorderable rows.
+inline FlexItem* makeReorderSuffix(int index, int count,
+                                   std::function<void(int delta)> onMove,
+                                   std::function<void()> onRemove,
+                                   bool canRemove = true) {
+  const bool hasMove = static_cast<bool>(onMove);
+  auto* upBtn = makeIconButton(
+      IconId::ArrowUp,
+      [onMove]() {
+        if (onMove) onMove(-1);
+      },
+      Tokens::ControlSize::Sm, Tokens::Type::Body, ButtonVariant::Ghost);
+  upBtn->setEnabled(hasMove && index > 0);
+
+  auto* downBtn = makeIconButton(
+      IconId::ArrowDown,
+      [move = std::move(onMove)]() {
+        if (move) move(1);
+      },
+      Tokens::ControlSize::Sm, Tokens::Type::Body, ButtonVariant::Ghost);
+  downBtn->setEnabled(hasMove && index >= 0 && index + 1 < count);
+
+  auto* row = lerp::kit::ui::HStack()
+                  .align(FlexAlign::Center)
+                  .spacing(Tokens::Space::Xs)
+                  .children(lerp::kit::ui::Child(upBtn, 0.0),
+                            lerp::kit::ui::Child(downBtn, 0.0))
+                  .get();
+  if (canRemove) {
+    const bool hasRemove = static_cast<bool>(onRemove);
+    auto* remBtn = makeIconButton(IconId::Trash, std::move(onRemove),
+                                  Tokens::ControlSize::Sm, Tokens::Type::Body,
+                                  ButtonVariant::Ghost);
+    remBtn->setEnabled(hasRemove);
+    row->addChild(remBtn, 0.0);
+  }
+  return row;
+}
+
+// Re-measures a modal card after dynamic content changes, clamping to the window viewport.
+inline void syncModalCardHeight(FlexItem* card, qreal width, qreal minHeight = kModalMinHeight) {
+  if (!card) return;
+  if (width > 0.0) card->setFixedWidth(width);
+  card->setFixedHeight(0.0);
+  card->relayout(true);
+
+  qreal h = std::max<qreal>(minHeight, card->implicitHeight());
+  QQuickWindow* win = card->window();
+  if (win && win->height() > 0) {
+    const qreal maxH = std::max<qreal>(minHeight, win->height() - Tokens::Space::Xl * 2.0);
+    h = std::min(h, maxH);
+  }
+  const qreal w = width > 0.0 ? width : (card->width() > 0.0 ? card->width() : card->implicitWidth());
+  card->setFixedHeight(h);
+  if (!qFuzzyCompare(card->width(), w) || !qFuzzyCompare(card->height(), h)) {
+    card->setSize(QSizeF(w, h));
+  }
+  card->relayout(true);
+
+  if (win && win->height() > 0) {
+    const qreal maxY = std::max<qreal>(Tokens::Space::Sm, win->height() - h - Tokens::Space::Sm);
+    card->setY(std::round(std::clamp<qreal>(card->y(), Tokens::Space::Sm, maxY)));
+  }
+}
+
+// Sizes, centers, and shows a modal card inside Window's OverlayLayer.
+inline void presentModalCard(Window* win, FlexItem* card, qreal width,
+                             qreal minHeight = kModalMinHeight,
+                             std::function<void()> onDismiss = {}) {
+  if (!win || !card) return;
+  if (width > 0.0) card->setFixedWidth(width);
+  card->relayout(true);
+
+  const qreal w = width > 0.0 ? width : (card->width() > 0.0 ? card->width() : card->implicitWidth());
+  const qreal maxH = std::max<qreal>(minHeight, win->height() - Tokens::Space::Xl * 2.0);
+  const qreal cardH = std::clamp<qreal>(card->implicitHeight(), minHeight, maxH);
+  card->setFixedHeight(cardH);
+  card->setSize(QSizeF(w, cardH));
+  card->relayout(true);
+
+  const QPointF pos(std::max<qreal>(Tokens::Space::Lg, (win->width() - w) * 0.5),
+                    std::max<qreal>(Tokens::Space::Xl, (win->height() - cardH) * 0.44));
+  win->showOverlay(card, pos, true, std::move(onDismiss));
+}
+
+inline void showDestructiveConfirmDialog(Window* win, IconId icon, const QString& heading,
+                                         const QString& body, const QString& confirmLabel,
+                                         std::function<void()> onConfirm) {
+  if (!win) return;
+  showAlertDialog(win, {
+      .icon = icon,
+      .heading = heading,
+      .body = body,
+      .responses = {
+          {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
+          {QStringLiteral("confirm"), confirmLabel, RowTone::Destructive, true},
+      },
+      .onResponse = [cb = std::move(onConfirm)](const QString& id) {
+        if (id == QLatin1String("confirm") && cb) cb();
+      },
+  });
+}
+
+struct SearchablePickerItem {
+  QString id;
+  QString title;
+  QString subtitle;
+  QString searchText;
+  bool active = false;
+};
+
+struct SearchablePickerSpec {
+  QString title;
+  QString placeholder;
+  QString emptyText;
+  QString activeTag;
+  qreal width = kPickerDefaultWidth;
+  qreal listHeight = kPickerDefaultListHeight;
+  QVector<SearchablePickerItem> items;
+  std::function<void(const SearchablePickerItem&)> onPick;
+};
+
+inline void showSearchablePickerModal(Window* win, SearchablePickerSpec spec) {
+  if (!win) return;
+
+  struct PickerRow final : VirtualRow {
+    FlexItem* root = nullptr;
+    Label* titleLbl = nullptr;
+    Label* subLbl = nullptr;
+    Label* tagLbl = nullptr;
+    Icon* checkIc = nullptr;
+    QPointer<Window> win;
+    QString activeTag;
+    std::shared_ptr<QVector<SearchablePickerItem>> items;
+    std::function<void(const SearchablePickerItem&)> onPick;
+
+    QQuickItem* rootItem() const noexcept override { return root; }
+
+    void bind(int index) override {
+      boundIndex = index;
+      if (!items || index < 0 || index >= items->size()) return;
+      const auto& item = (*items)[index];
+      if (titleLbl) {
+        titleLbl->setText(item.title);
+        titleLbl->setColorRole(item.active ? ColorRole::TextMuted : ColorRole::Text);
+      }
+      if (subLbl) {
+        subLbl->setText(item.subtitle);
+        subLbl->setVisibleInLayout(!item.subtitle.isEmpty());
+      }
+      if (tagLbl) {
+        tagLbl->setText(activeTag);
+        tagLbl->setVisibleInLayout(item.active && !activeTag.isEmpty());
+      }
+      if (checkIc) {
+        checkIc->setVisibleInLayout(item.active);
+      }
+    }
+  };
+
+  QPointer<Window> safeWin(win);
+  auto allItems = std::make_shared<QVector<SearchablePickerItem>>(std::move(spec.items));
+  auto filtered = std::make_shared<QVector<SearchablePickerItem>>(*allItems);
+  auto onPick = std::move(spec.onPick);
+  const QString activeTag = spec.activeTag;
+  const QString placeholder = spec.placeholder.isEmpty() ? QStringLiteral("Search…") : spec.placeholder;
+  const QString emptyText = spec.emptyText.isEmpty() ? QStringLiteral("No matching items") : spec.emptyText;
+
+  auto* list = new VirtualList();
+  list->setRowHeight(Tokens::ControlSize::RowSpacious);
+  list->setSpacing(Tokens::Space::Xxs);
+  list->setRowFactory([safeWin, filtered, activeTag, onPick](QQuickItem* parent) -> std::unique_ptr<VirtualRow> {
+    auto r = std::make_unique<PickerRow>();
+    r->win = safeWin;
+    r->activeTag = activeTag;
+    r->items = filtered;
+    r->onPick = onPick;
+    r->root = lerp::kit::ui::HStack(parent)
+                  .padding(Tokens::Space::Sm, Tokens::Space::Md)
+                  .spacing(Tokens::Space::Md)
+                  .align(FlexAlign::Center)
+                  .radius(Tokens::Radius::Md)
+                  .hover(ColorRole::SurfaceHigh)
+                  .children(
+                      lerp::kit::ui::VStack()
+                          .spacing(Tokens::Space::Xxs)
+                          .grow(1.0)
+                          .children(
+                              lerp::kit::ui::Text()
+                                  .font(Tokens::Type::BodySm, QFont::Medium)
+                                  .color(ColorRole::Text)
+                                  .elide(TextElide::Right)
+                                  .ref(r->titleLbl),
+                              lerp::kit::ui::Text()
+                                  .fontSize(Tokens::Type::Caption)
+                                  .color(ColorRole::TextMuted)
+                                  .elide(TextElide::Right)
+                                  .ref(r->subLbl)),
+                      lerp::kit::ui::Text(activeTag)
+                          .fontSize(Tokens::Type::Caption)
+                          .color(ColorRole::TextMuted)
+                          .visible(false)
+                          .ref(r->tagLbl),
+                      lerp::kit::ui::Icon(IconId::Check)
+                          .iconSize(Tokens::Type::Body)
+                          .color(ColorRole::TextMuted)
+                          .visible(false)
+                          .ref(r->checkIc))
+                  .get();
+
+    PickerRow* raw = r.get();
+    r->root->setOnClick([raw]() {
+      if (!raw->items || raw->boundIndex < 0 || raw->boundIndex >= raw->items->size()) return;
+      const SearchablePickerItem picked = (*raw->items)[raw->boundIndex];
+      auto cb = raw->onPick;
+      QPointer<Window> targetWin = raw->win;
+      if (targetWin) targetWin->hideOverlay();
+      if (cb) cb(picked);
+    });
+    return r;
+  });
+
+  QPointer<SearchField> safeSearch;
+  QPointer<VirtualList> safeList(list);
+  QPointer<FlexItem> safeEmpty;
+
+  auto applyFilter = [safeList, safeEmpty, filtered, allItems](const QString& query) {
+    const QString needle = query.trimmed();
+    filtered->clear();
+    filtered->reserve(allItems->size());
+    for (const auto& item : *allItems) {
+      if (needle.isEmpty() ||
+          item.title.contains(needle, Qt::CaseInsensitive) ||
+          item.subtitle.contains(needle, Qt::CaseInsensitive) ||
+          item.searchText.contains(needle, Qt::CaseInsensitive) ||
+          item.id.contains(needle, Qt::CaseInsensitive)) {
+        filtered->push_back(item);
+      }
+    }
+    const bool empty = filtered->isEmpty();
+    if (safeList) {
+      safeList->setCount(static_cast<int>(filtered->size()));
+      safeList->setVisible(!empty);
+    }
+    if (safeEmpty) safeEmpty->setVisibleInLayout(empty);
+  };
+
+  auto* card =
+      lerp::kit::ui::VStack()
+          .bg(ColorRole::SidebarBg, Tokens::Radius::Window)
+          .padding(Tokens::Space::Xl, Tokens::Space::Xl)
+          .spacing(Tokens::Space::Md)
+          .fixedWidth(spec.width)
+          .children(
+              lerp::kit::ui::HStack()
+                  .align(FlexAlign::Center)
+                  .spacing(Tokens::Space::Sm)
+                  .children(
+                      lerp::kit::ui::Text(spec.title)
+                          .font(Tokens::Type::Title, QFont::DemiBold)
+                          .color(ColorRole::Text)
+                          .elide(TextElide::Right)
+                          .grow(1.0),
+                      lerp::kit::ui::Child(
+                          makeWindowControlButton(IconId::X, [safeWin]() {
+                            if (safeWin) safeWin->hideOverlay();
+                          }),
+                          0.0)),
+              lerp::kit::ui::SearchField(placeholder)
+                  .showNavigation(false)
+                  .ref(safeSearch),
+              lerp::kit::ui::ZStack()
+                  .fixedHeight(spec.listHeight)
+                  .children(
+                      lerp::kit::ui::Child(list, 0.0, ZAlign::Fill),
+                      lerp::kit::ui::Box()
+                          .padding(Tokens::Space::Md)
+                          .zAlign(ZAlign::Center)
+                          .visible(false)
+                          .ref(safeEmpty)
+                          .children(
+                              lerp::kit::ui::Text(emptyText)
+                                  .fontSize(Tokens::Type::BodySm)
+                                  .color(ColorRole::TextMuted)
+                                  .align(TextAlign::Center)
+                                  .wrap(true))),
+              lerp::kit::ui::HStack()
+                  .justify(FlexJustify::End)
+                  .children(
+                      lerp::kit::ui::Child(
+                          makeActionButton(QStringLiteral("Cancel"), ButtonVariant::Utility,
+                                           [safeWin]() {
+                                             if (safeWin) safeWin->hideOverlay();
+                                           },
+                                           Tokens::ControlSize::Md),
+                          0.0)))
+          .get();
+
+  if (safeSearch) {
+    safeSearch->setOnTextChanged(applyFilter);
+  }
+  applyFilter({});
+  presentModalCard(win, card, spec.width);
+  if (safeSearch) safeSearch->focusInput();
 }
 
 } // namespace lerp::settings::ui
