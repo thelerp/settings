@@ -1304,6 +1304,229 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
   audio->refreshSoundInfo();
 }
 
+void buildSoundLevelsPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto* audio = be->audio();
+
+  auto refreshAct = makeSpinnerAction(QStringLiteral("Refresh"));
+  auto* headerRow = lerp::kit::ui::HStack()
+                        .align(FlexAlign::Center)
+                        .spacing(Tokens::Space::Sm)
+                        .children(
+                            lerp::kit::ui::Text(QStringLiteral("Active audio streams"))
+                                .font(Tokens::Type::BodySm, QFont::Medium)
+                                .color(ColorRole::TextMuted)
+                                .grow(1.0),
+                            lerp::kit::ui::Child(refreshAct.container, 0.0))
+                        .get();
+  root->addChild(headerRow, 0.0);
+
+  auto* outGroup = makeGroup(root, QStringLiteral("Outputs"));
+  auto* inGroup = makeGroup(root, QStringLiteral("Inputs"));
+  inGroup->setVisibleInLayout(false);
+
+  auto triggerRefresh = [audio, refreshAct]() {
+    refreshAct.setBusy(true, QStringLiteral("Refreshing…"), QStringLiteral("Refresh"));
+    audio->refreshAppStreams();
+  };
+  if (refreshAct.button) refreshAct.button->setOnClick(triggerRefresh);
+
+  auto* emptyCard = makeStatusCard(
+      root, IconId::Sliders, QStringLiteral("No active audio streams"),
+      QStringLiteral("Applications currently playing or recording audio will appear here."),
+      QStringLiteral("Refresh"), triggerRefresh);
+  emptyCard->setVisibleInLayout(false);
+
+  addLoadingRow(outGroup, QStringLiteral("Loading active audio streams…"));
+
+  QPointer<PreferencesGroup> safeOutGroup(outGroup);
+  QPointer<PreferencesGroup> safeInGroup(inGroup);
+  QPointer<Card> safeEmptyCard(emptyCard);
+
+  auto populateStreams = [be, safeOutGroup, safeInGroup, safeEmptyCard, refreshAct](
+                             const QVector<lerp::core::AudioStreamInfo>& streams) {
+    refreshAct.setBusy(false, QStringLiteral("Refreshing…"), QStringLiteral("Refresh"));
+    if (!safeOutGroup || !safeInGroup || !safeEmptyCard) return;
+
+    safeOutGroup->clearRows();
+    safeInGroup->clearRows();
+
+    const bool allowBoost = be->settings().system().overamplification.get();
+    int outCount = 0;
+    int inCount = 0;
+
+    for (const auto& s : streams) {
+      const QString title = !s.appName.isEmpty()
+          ? s.appName
+          : (!s.name.isEmpty() ? s.name : QStringLiteral("Application"));
+      const QString subtitle = (!s.name.isEmpty() && s.name != title) ? s.name : QString();
+      const int maxPct = (!s.isInput && allowBoost) ? 150 : 100;
+      const int pct = std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, maxPct);
+
+      auto mutedState = std::make_shared<bool>(s.muted);
+      auto* muteBtn = makeIconButton(s.muted ? IconId::VolumeMute : IconId::Volume, {},
+                                     Tokens::ControlSize::Sm, Tokens::Type::TitleSm, ButtonVariant::Ghost);
+      QPointer<Button> safeMute(muteBtn);
+      const quint32 streamIdx = s.index;
+      const bool isInput = s.isInput;
+      muteBtn->setOnClick([be, safeMute, mutedState, streamIdx, isInput]() {
+        *mutedState = !*mutedState;
+        be->setAppStreamMutedAsync(streamIdx, isInput, *mutedState);
+        if (safeMute) safeMute->setIcon(*mutedState ? IconId::VolumeMute : IconId::Volume);
+      });
+
+      PreferencesGroup* targetGroup = isInput ? safeInGroup.data() : safeOutGroup.data();
+      auto* row = addNativeSliderRow(
+          targetGroup, title, subtitle,
+          0.0, static_cast<double>(maxPct), 1.0, static_cast<double>(pct),
+          QStringLiteral("%"), 0,
+          [be, streamIdx, isInput](double v) {
+            be->setAppStreamVolumeAsync(streamIdx, isInput, static_cast<int>(std::lround(v)));
+          });
+      row->addPrefix(muteBtn);
+
+      if (isInput) ++inCount;
+      else ++outCount;
+    }
+
+    const bool any = (outCount + inCount) > 0;
+    safeEmptyCard->setVisibleInLayout(!any);
+    safeOutGroup->setVisibleInLayout(outCount > 0);
+    safeInGroup->setVisibleInLayout(inCount > 0);
+    relayoutAncestors(safeOutGroup);
+  };
+
+  QObject::connect(audio, &AudioBridge::appStreamsReady, ctx.pageScope, populateStreams);
+  be->settings().system().overamplification.observe(ctx.pageScope, [triggerRefresh](bool) {
+    triggerRefresh();
+  }, false);
+
+  triggerRefresh();
+}
+
+void buildSoundAlertsPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto* audio = be->audio();
+  auto& sys = be->settings().system();
+
+  struct AlertOption {
+    QString label;
+    QString subtitle;
+    QString path;
+    bool isNone = false;
+  };
+
+  auto options = std::make_shared<std::vector<AlertOption>>();
+  auto seenPaths = std::make_shared<QSet<QString>>();
+
+  auto addOption = [options, seenPaths](const QString& label, const QString& path,
+                                        bool isNone = false, const QString& subtitle = {}) {
+    if (isNone) {
+      options->push_back({label, subtitle, path, true});
+      return;
+    }
+    if (path.isEmpty() || seenPaths->contains(path)) return;
+    seenPaths->insert(path);
+    options->push_back({label.isEmpty() ? formatAlertSoundValue(path) : label, subtitle, path, false});
+  };
+
+  options->push_back({QStringLiteral("Default"),
+                      QStringLiteral("System default alert sound"),
+                      QString(),
+                      false});
+  addOption(QStringLiteral("None"), QStringLiteral("none"), true,
+            QStringLiteral("Mute system alert sounds"));
+
+  const QString dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+  const QStringList scanDirs = {
+      dataHome + QStringLiteral("/sounds/lerp"),
+      QStringLiteral("/usr/share/sounds/freedesktop/stereo"),
+      QStringLiteral("/usr/share/sounds/gnome/default/alerts"),
+  };
+  const QVariantList scanned = AudioBridge::scanAlertSounds(scanDirs);
+  for (const QVariant& item : scanned) {
+    const auto info = lerp::core::AudioAlertSoundInfo::fromVariantMap(item.toMap());
+    addOption(info.label, info.path);
+  }
+  const auto stateSounds = audio->soundState().sounds;
+  for (const auto& info : stateSounds) {
+    addOption(info.label, info.path);
+  }
+
+  auto* group = makeGroup(root, {}, nullptr,
+                          QStringLiteral("Select a sound to preview and set as the system alert chime"));
+
+  struct CheckEntry {
+    QString value;
+    QPointer<Icon> checkIcon;
+  };
+  auto checkEntries = std::make_shared<std::vector<CheckEntry>>();
+  QPointer<PreferencesGroup> safeGroup(group);
+
+  auto syncChecks = [checkEntries, safeGroup](const QString& activeVal) {
+    const QString norm = activeVal.trimmed();
+    for (const auto& entry : *checkEntries) {
+      if (!entry.checkIcon) continue;
+      const bool selected = (entry.value.compare(norm, Qt::CaseInsensitive) == 0);
+      entry.checkIcon->setVisibleInLayout(selected);
+    }
+    relayoutAncestors(safeGroup);
+  };
+
+  auto populateRows = [be, &sys, safeGroup, options, checkEntries, syncChecks]() {
+    if (!safeGroup) return;
+    safeGroup->clearRows();
+    checkEntries->clear();
+
+    const QString currentVal = sys.alertSound.get().trimmed();
+    for (const auto& opt : *options) {
+      auto* checkIc = lerp::kit::ui::Icon(IconId::Check)
+                          .iconSize(Tokens::Type::Title)
+                          .color(ColorRole::Accent)
+                          .get();
+      const bool selected = (opt.path.compare(currentVal, Qt::CaseInsensitive) == 0);
+      checkIc->setVisibleInLayout(selected);
+
+      auto* row = lerp::kit::ui::ActionRow(opt.label)
+                      .icon(opt.isNone ? IconId::BellOff : IconId::Bell, ColorRole::TextMuted)
+                      .also([&](ActionRow* r) {
+                        if (!opt.subtitle.isEmpty()) {
+                          r->setSubtitle(opt.subtitle);
+                        }
+                        r->addSuffix(checkIc);
+                      })
+                      .onActivated([be, &sys, opt, syncChecks]() {
+                        sys.alertSound.set(opt.path);
+                        syncChecks(opt.path);
+                        if (!opt.isNone) {
+                          be->playTestSound(opt.path);
+                        }
+                      })
+                      .get();
+      safeGroup->addRow(row);
+      checkEntries->push_back({opt.path, checkIc});
+    }
+    relayoutAncestors(safeGroup);
+  };
+
+  populateRows();
+
+  sys.alertSound.observe(ctx.pageScope, [syncChecks](const QString& val) {
+    syncChecks(val);
+  }, false);
+
+  QObject::connect(audio, &AudioBridge::soundStateReady, ctx.pageScope,
+                   [addOption, options, populateRows](const lerp::core::AudioStateInfo& snap) {
+                     const std::size_t before = options->size();
+                     for (const auto& info : snap.sounds) {
+                       addOption(info.label, info.path, false);
+                     }
+                     if (options->size() != before) populateRows();
+                   });
+  audio->refreshSoundInfo();
+}
+
+// Notifications Page
 void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
   auto& s = ctx.backend->settings();
   auto* g1 = makeGroup(root, QStringLiteral("Alerts & Banners"));
