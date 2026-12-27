@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build Lerp Settings & CTests (Ubuntu 26.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout settings
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: settings
+          persist-credentials: false
+
+      - name: Checkout lerp
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: thelerp/lerp
+          path: lerp
+          persist-credentials: false
+
+      - name: Checkout lerpkit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: thelerp/lerpkit
+          path: lerpkit
+          persist-credentials: false
+
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-settings-u2604-${{ hashFiles('lerp/core/**/CMakeLists.txt', 'lerpkit/CMakeLists.txt', 'settings/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-settings-u2604-${{ hashFiles('lerp/core/**/CMakeLists.txt', 'lerpkit/CMakeLists.txt', 'settings/CMakeLists.txt') }}-
+            ccache-settings-u2604-
+
+      - name: Build core + lerpkit + settings and run CTests (Ubuntu 26.04)
+        run: |
+          mkdir -p "$PWD/.ccache"
+          docker run --rm \
+            -v "$PWD:/work" \
+            -e CCACHE_DIR=/work/.ccache \
+            -e CCACHE_MAXSIZE=2G \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            ubuntu:26.04 bash -euo pipefail -c '
+              trap '\''chown -R "$HOST_UID:$HOST_GID" /work/.ccache /work/build-* /work/_prefix 2>/dev/null || true'\'' EXIT
+              apt-get update -qq
+              apt-get install -y --no-install-recommends \
+                cmake ninja-build g++ ccache pkgconf python3 \
+                zlib1g-dev libwayland-dev libwayland-bin wayland-protocols \
+                libglib2.0-dev libpulse-dev libgl-dev libegl-dev libxkbcommon-dev libfreetype-dev \
+                qt6-base-dev qt6-base-dev-tools qt6-base-private-dev \
+                qt6-declarative-dev qt6-declarative-private-dev \
+                qt6-shadertools-dev qt6-wayland-dev qt6-wayland-private-dev \
+                libqt6svg6 qt6-svg-plugins qt6-image-formats-plugins
+
+              PREFIX=/work/_prefix
+              export CMAKE_C_COMPILER_LAUNCHER=ccache
+              export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+              ccache --zero-stats
+
+              cmake -S /work/lerp/core -B /work/build-core -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+                -DSETTINGSCORE_BUILD_TESTS=OFF
+              cmake --build /work/build-core -j"$(nproc)"
+              cmake --install /work/build-core
+
+              cmake -S /work/lerpkit -B /work/build-lerpkit -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+                -DCMAKE_PREFIX_PATH="$PREFIX" \
+                -DLERPKIT_BUILD_TESTS=OFF
+              cmake --build /work/build-lerpkit -j"$(nproc)"
+              cmake --install /work/build-lerpkit
+
+              cmake -S /work/settings -B /work/build-settings -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+                -DCMAKE_PREFIX_PATH="$PREFIX" \
+                -DBUILD_TESTING=ON
+              cmake --build /work/build-settings -j"$(nproc)"
+              QT_QPA_PLATFORM=offscreen ctest --test-dir /work/build-settings --output-on-failure
+
+              ccache --show-stats || true
+            '
+
+  zizmor:
+    name: Workflow Security Lint (zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout settings
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
