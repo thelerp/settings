@@ -755,10 +755,173 @@ void buildTrackpadPage(FlexItem* root, PageContext& ctx) {
 
 // Printers & Scanners Page
 void buildPrintersPage(FlexItem* root, PageContext& ctx) {
-  auto* pr = ctx.backend->printers();
-  auto& sys = ctx.backend->settings().system();
+  auto* be = ctx.backend;
+  auto* pr = be->printers();
+  auto& sys = be->settings().system();
 
-  auto* g1 = makeGroup(root, QStringLiteral("Printers"));
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<PrintersBridge> safePr(pr);
+
+  auto openAddPrinterDialog = [safeWin, safeBe, toast = ctx.showToast]() {
+    if (!safeWin || !safeBe) return;
+
+    PreferencesGroup* discoveredGroup = nullptr;
+    EntryRow* nameRow = nullptr;
+    EntryRow* uriRow = nullptr;
+    EntryRow* driverRow = nullptr;
+    Label* errLbl = nullptr;
+
+    auto addAction = makeSpinnerAction(QStringLiteral("Add Printer"), {}, ButtonVariant::Primary);
+
+    constexpr qreal kModalW = 480.0;
+
+    auto* discoveredScroll = new ScrollView();
+    discoveredScroll->setImplicitHeight(156.0);
+    discoveredScroll->setHeight(156.0);
+    discoveredGroup = makeGroup(discoveredScroll->content(), QStringLiteral("Discovered Devices"));
+    addLoadingRow(discoveredGroup, QStringLiteral("Searching for local and network printers…"));
+
+    auto* formGroup = lerp::kit::ui::PreferencesGroup(QStringLiteral("Printer Details"))
+                          .rows(
+                              lerp::kit::ui::EntryRow(QStringLiteral("Printer Name"))
+                                  .placeholder(QStringLiteral("e.g. Office_Laser"))
+                                  .ref(nameRow),
+                              lerp::kit::ui::EntryRow(QStringLiteral("Device URI"))
+                                  .placeholder(QStringLiteral("e.g. ipp://192.168.1.50/ipp/print"))
+                                  .ref(uriRow),
+                              lerp::kit::ui::EntryRow(QStringLiteral("Driver"))
+                                  .text(QStringLiteral("everywhere"))
+                                  .placeholder(QStringLiteral("everywhere"))
+                                  .ref(driverRow))
+                          .get();
+
+    auto* modal = lerp::kit::ui::VStack()
+                      .bg(ColorRole::SidebarBg, Tokens::Radius::Window)
+                      .padding(Tokens::Space::Xl, Tokens::Space::Xl)
+                      .spacing(Tokens::Space::Md)
+                      .fixedWidth(kModalW)
+                      .children(
+                          lerp::kit::ui::HStack()
+                              .align(FlexAlign::Center)
+                              .spacing(Tokens::Space::Sm)
+                              .children(
+                                  lerp::kit::ui::Text(QStringLiteral("Add Printer"))
+                                      .font(Tokens::Type::Title, QFont::DemiBold)
+                                      .color(ColorRole::Text)
+                                      .grow(1.0),
+                                  lerp::kit::ui::Child(
+                                      makeWindowControlButton(IconId::X, [safeWin]() {
+                                        if (safeWin) safeWin->hideOverlay();
+                                      }),
+                                      0.0)),
+                          lerp::kit::ui::Child(discoveredScroll, 0.0),
+                          lerp::kit::ui::Child(formGroup, 0.0),
+                          lerp::kit::ui::Text()
+                              .fontSize(Tokens::Type::Caption)
+                              .color(ColorRole::Danger)
+                              .wrap(true)
+                              .visible(false)
+                              .ref(errLbl),
+                          lerp::kit::ui::HStack()
+                              .justify(FlexJustify::End)
+                              .align(FlexAlign::Center)
+                              .spacing(Tokens::Space::Sm)
+                              .children(
+                                  lerp::kit::ui::Child(
+                                      makeActionButton(QStringLiteral("Cancel"), ButtonVariant::Utility,
+                                                       [safeWin]() {
+                                                         if (safeWin) safeWin->hideOverlay();
+                                                       },
+                                                       Tokens::ControlSize::Sm),
+                                      0.0),
+                                  lerp::kit::ui::Child(addAction.container, 0.0)))
+                      .get();
+
+    QPointer<FlexItem> safeModal(modal);
+    QPointer<PreferencesGroup> safeDiscGroup(discoveredGroup);
+    QPointer<EntryRow> safeNameRow(nameRow);
+    QPointer<EntryRow> safeUriRow(uriRow);
+    QPointer<EntryRow> safeDriverRow(driverRow);
+    QPointer<Label> safeErrLbl(errLbl);
+
+    auto showErr = [safeErrLbl, safeModal](const QString& msg) {
+      if (!safeErrLbl) return;
+      safeErrLbl->setText(msg);
+      safeErrLbl->setVisibleInLayout(!msg.isEmpty());
+      if (safeModal) syncModalCardHeight(safeModal, kModalW);
+    };
+
+    addAction.button->setOnClick([safeBe, safeWin, safeModal, safeNameRow, safeUriRow, safeDriverRow,
+                                  addAction, showErr, toast]() {
+      if (!safeBe || !safeNameRow || !safeUriRow || !safeDriverRow) return;
+      const QString name = safeNameRow->text().trimmed();
+      const QString uri = safeUriRow->text().trimmed();
+      const QString driver = safeDriverRow->text().trimmed().isEmpty()
+                                 ? QStringLiteral("everywhere")
+                                 : safeDriverRow->text().trimmed();
+
+      if (!PrintersBridge::isValidQueueName(name)) {
+        showErr(QStringLiteral("Enter a valid queue name (no spaces, '/', or '#')."));
+        return;
+      }
+      if (uri.isEmpty()) {
+        showErr(QStringLiteral("Select a discovered printer or enter a device URI."));
+        return;
+      }
+
+      showErr({});
+      addAction.setBusy(true, QStringLiteral("Adding…"), QStringLiteral("Add Printer"));
+      safeBe->addPrinterAsync(name, uri, driver,
+                              [safeWin, safeModal, addAction, showErr, toast, name](bool ok, const QString& err) {
+                                if (ok) {
+                                  if (safeModal && safeWin) safeWin->hideOverlay();
+                                  if (toast) toast(QStringLiteral("Added printer %1").arg(name));
+                                  return;
+                                }
+                                if (!safeModal) return;
+                                addAction.setBusy(false, QStringLiteral("Adding…"), QStringLiteral("Add Printer"));
+                                showErr(err.isEmpty() ? QStringLiteral("Failed to add printer.") : err);
+                              });
+    });
+
+    presentModalCard(safeWin, modal, kModalW);
+
+    safeBe->discoverPrintersAsync([safeModal, safeDiscGroup, safeNameRow, safeUriRow](const QVariantList& devices) {
+      if (!safeModal || !safeDiscGroup) return;
+      safeDiscGroup->clearRows();
+      if (devices.isEmpty()) {
+        addEmptyStatusRow(safeDiscGroup, IconId::Printer, QStringLiteral("No Printers Discovered"),
+                          QStringLiteral("Enter a device URI manually below (for example ipp://host/ipp/print)."));
+      } else {
+        for (const QVariant& v : devices) {
+          const QVariantMap d = v.toMap();
+          const QString uri = d.value(QStringLiteral("uri")).toString().trimmed();
+          const QString rawName = d.value(QStringLiteral("name")).toString().trimmed();
+          const QString label = rawName.isEmpty() ? uri : rawName;
+          const QString queueSuggestion = sanitizePrinterQueueName(label);
+          auto fillPrinter = [safeNameRow, safeUriRow, uri, queueSuggestion]() {
+            if (safeUriRow) safeUriRow->setText(uri);
+            if (safeNameRow && !queueSuggestion.isEmpty()) {
+              safeNameRow->setText(queueSuggestion);
+            }
+          };
+          auto* row = addActionRow(
+              safeDiscGroup, label, uri,
+              makeActionButton(QStringLiteral("Use"), ButtonVariant::Utility, fillPrinter,
+                               Tokens::ControlSize::Sm),
+              IconId::Printer);
+          row->setActivatable(true);
+          row->setOnActivated(std::move(fillPrinter));
+        }
+      }
+      relayoutAncestors(safeDiscGroup);
+    });
+  };
+
+  auto* addPrinterBtn = makeActionButton(QStringLiteral("Add Printer…"), ButtonVariant::Utility,
+                                         openAddPrinterDialog, Tokens::ControlSize::Sm);
+  auto* g1 = makeGroup(root, QStringLiteral("Printers"), addPrinterBtn);
   addLoadingRow(g1, QStringLiteral("Checking CUPS print queues…"));
 
   auto* g2 = makeGroup(root, QStringLiteral("Paper & Defaults"));
@@ -773,18 +936,20 @@ void buildPrintersPage(FlexItem* root, PageContext& ctx) {
   }
   auto* paperCombo = addComboRow(g2, QStringLiteral("Default paper size"),
                                  QStringLiteral("Saved to ~/.cups/lpoptions and system settings"), papers, initPaperIdx,
-                                 [&sys, pr, papers](int idx) {
+                                 [safeBe, safePr, papers](int idx) {
                                    if (idx >= 0 && idx < static_cast<int>(papers.size())) {
                                      const QString sz = papers[static_cast<std::size_t>(idx)];
-                                     sys.paperSize.set(sz);
-                                     pr->setPaperSize(sz);
+                                     if (auto* rawBe = safeBe.data()) rawBe->settings().system().paperSize.set(sz);
+                                     if (auto* rawPr = safePr.data()) rawPr->setPaperSize(sz);
                                    }
                                  },
                                  IconId::Printer);
-  sys.paperSize.observe(ctx.pageScope, [paperCombo, papers](const QString& ps) {
+  QPointer<ComboRow> safePaperCombo(paperCombo);
+  sys.paperSize.observe(ctx.pageScope, [safePaperCombo, papers](const QString& ps) {
+    if (!safePaperCombo) return;
     for (int i = 0; i < static_cast<int>(papers.size()); ++i) {
       if (papers[static_cast<std::size_t>(i)].compare(ps, Qt::CaseInsensitive) == 0) {
-        paperCombo->setSelectedIndex(i);
+        safePaperCombo->setSelectedIndex(i);
         break;
       }
     }
@@ -797,82 +962,150 @@ void buildPrintersPage(FlexItem* root, PageContext& ctx) {
 
   auto* scannersFoundGroup = makeGroup(root, QStringLiteral("Detected Scanners"));
   scannersFoundGroup->setVisibleInLayout(false);
+  QPointer<PreferencesGroup> safeScannersGroup(scannersFoundGroup);
 
   auto userScannedPtr = std::make_shared<bool>(false);
-  scanAction.button->setOnClick([pr, scanAction, userScannedPtr]() {
+  scanAction.button->setOnClick([safePr, scanAction, userScannedPtr]() {
+    if (!safePr) return;
     *userScannedPtr = true;
     scanAction.setBusy(true, QStringLiteral("Scanning…"), QStringLiteral("Scan"));
-    pr->refreshScanners();
+    safePr->refreshScanners();
   });
 
-  QObject::connect(pr, &PrintersBridge::scanningChanged, ctx.pageScope, [pr, scanAction]() {
-    scanAction.setBusy(pr->scanning(), QStringLiteral("Scanning…"), QStringLiteral("Scan"));
+  QObject::connect(pr, &PrintersBridge::scanningChanged, ctx.pageScope, [safePr, scanAction]() {
+    if (!safePr) return;
+    scanAction.setBusy(safePr->scanning(), QStringLiteral("Scanning…"), QStringLiteral("Scan"));
   });
 
   QObject::connect(pr, &PrintersBridge::scannersChanged, ctx.pageScope,
-                   [pr, scannersFoundGroup, userScannedPtr, toast = ctx.showToast]() {
-                     scannersFoundGroup->clearRows();
-                     const QVariantList list = pr->scanners();
+                   [safePr, safeScannersGroup, userScannedPtr, toast = ctx.showToast]() {
+                     if (!safePr || !safeScannersGroup) return;
+                     safeScannersGroup->clearRows();
+                     const QVariantList list = safePr->scanners();
                      const bool explicitScan = std::exchange(*userScannedPtr, false);
                      if (list.isEmpty()) {
-                       scannersFoundGroup->setVisibleInLayout(false);
+                       safeScannersGroup->setVisibleInLayout(false);
                        if (explicitScan && toast) toast(QStringLiteral("No SANE scanners detected"));
                        return;
                      }
-                     scannersFoundGroup->setVisibleInLayout(true);
+                     safeScannersGroup->setVisibleInLayout(true);
                      for (const QVariant& v : list) {
                        const QVariantMap sc = v.toMap();
                        const QString model = sc.value(QStringLiteral("name"),
                                                       sc.value(QStringLiteral("model"), QStringLiteral("Scanner"))).toString();
                        const QString uri = sc.value(QStringLiteral("device"), sc.value(QStringLiteral("vendor"))).toString();
-                       addValueRow(scannersFoundGroup, model, uri);
+                       addValueRow(safeScannersGroup, model, uri);
+                     }
+                     relayoutAncestors(safeScannersGroup);
+                   });
+
+  QObject::connect(pr, &PrintersBridge::printersChanged, ctx.pageScope, [safePr]() {
+    if (safePr) safePr->refreshStatus();
+  });
+
+  QObject::connect(pr, &PrintersBridge::operationFinished, ctx.pageScope,
+                   [toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (!toast) return;
+                     if (!ok) {
+                       toast(err.isEmpty() ? QStringLiteral("Printer operation failed") : err);
+                     } else if (op == QLatin1String("cancelAllJobs")) {
+                       toast(QStringLiteral("Cancelled queued print jobs"));
                      }
                    });
 
-  QObject::connect(pr, &PrintersBridge::statusReady, ctx.pageScope, [g1, pr, paperCombo, papers](const QVariantMap& st) {
-    const QString ps = st.value(QStringLiteral("paperSize")).toString();
-    if (!ps.isEmpty()) {
-      for (int i = 0; i < static_cast<int>(papers.size()); ++i) {
-        if (papers[static_cast<std::size_t>(i)].compare(ps, Qt::CaseInsensitive) == 0) {
-          paperCombo->setSelectedIndex(i);
-          break;
-        }
-      }
-    }
+  QPointer<PreferencesGroup> safePrintersGroup(g1);
+  QObject::connect(pr, &PrintersBridge::statusReady, ctx.pageScope,
+                   [safePrintersGroup, safePr, safeBe, safePaperCombo, papers, toast = ctx.showToast](const QVariantMap& st) {
+                     if (!safePrintersGroup) return;
+                     const QString ps = st.value(QStringLiteral("paperSize")).toString();
+                     if (!ps.isEmpty() && safePaperCombo) {
+                       for (int i = 0; i < static_cast<int>(papers.size()); ++i) {
+                         if (papers[static_cast<std::size_t>(i)].compare(ps, Qt::CaseInsensitive) == 0) {
+                           safePaperCombo->setSelectedIndex(i);
+                           break;
+                         }
+                       }
+                     }
 
-    g1->clearRows();
-    const QVariantList queues = st.contains(QStringLiteral("queues"))
-        ? st.value(QStringLiteral("queues")).toList()
-        : st.value(QStringLiteral("printers")).toList();
-    const QString defPrinter = st.value(QStringLiteral("defaultPrinter")).toString();
-    const bool cupsOk = st.value(QStringLiteral("cupsAvailable"),
-                                 st.value(QStringLiteral("cupsRunning"), false)).toBool();
-    if (queues.isEmpty()) {
-      addEmptyStatusRow(g1, IconId::Printer, QStringLiteral("No Printers Installed"),
-                        cupsOk ? QStringLiteral("CUPS print service is running and ready.")
-                               : QStringLiteral("CUPS print service is not running."));
-      return;
-    }
-    for (const QVariant& v : queues) {
-      const QVariantMap q = v.toMap();
-      const QString name = q.value(QStringLiteral("name")).toString();
-      const bool isDef = q.value(QStringLiteral("isDefault")).toBool() || (!defPrinter.isEmpty() && name == defPrinter);
-      const QString state = q.value(QStringLiteral("status"),
-                                    q.value(QStringLiteral("stateText"), QStringLiteral("Idle"))).toString();
-      auto* right = lerp::kit::ui::HStack()
-                        .align(FlexAlign::Center)
-                        .spacing(Tokens::Space::Sm)
-                        .children(
-                            lerp::kit::ui::Child(
-                                isDef ? static_cast<QQuickItem*>(makeStatusPill(QStringLiteral("Default"), ColorRole::AccentSubtle, ColorRole::Accent))
-                                      : static_cast<QQuickItem*>(makeActionButton(QStringLiteral("Set Default"), ButtonVariant::Utility,
-                                                                                  [pr, name]() { pr->setDefaultPrinter(name); },
-                                                                                  Tokens::ControlSize::Sm)),
-                                0.0))
-                        .get();
-      addActionRow(g1, name, state, right, IconId::Printer);
-    }
-  });
+                     safePrintersGroup->clearRows();
+                     const QVariantList queues = st.contains(QStringLiteral("queues"))
+                         ? st.value(QStringLiteral("queues")).toList()
+                         : st.value(QStringLiteral("printers")).toList();
+                     const QString defPrinter = st.value(QStringLiteral("defaultPrinter")).toString();
+                     const bool cupsOk = st.value(QStringLiteral("cupsAvailable"),
+                                                  st.value(QStringLiteral("cupsRunning"), false)).toBool();
+                     if (queues.isEmpty()) {
+                       addEmptyStatusRow(safePrintersGroup, IconId::Printer, QStringLiteral("No Printers Installed"),
+                                         cupsOk ? QStringLiteral("CUPS print service is running and ready.")
+                                                : QStringLiteral("CUPS print service is not running."));
+                       relayoutAncestors(safePrintersGroup);
+                       return;
+                     }
+                     for (const QVariant& v : queues) {
+                       const QVariantMap q = v.toMap();
+                       const QString name = q.value(QStringLiteral("name")).toString();
+                       const bool isDef = q.value(QStringLiteral("isDefault")).toBool() ||
+                                          (!defPrinter.isEmpty() && name == defPrinter);
+                       const bool paused = q.value(QStringLiteral("paused")).toBool();
+                       const int jobCount = q.value(QStringLiteral("jobs")).toInt();
+                       const QString state = q.value(QStringLiteral("status"),
+                                                     q.value(QStringLiteral("stateText"), QStringLiteral("Idle"))).toString();
+                       const QString sub = jobCount > 0
+                                               ? QStringLiteral("%1 · %2 active job%3")
+                                                     .arg(state)
+                                                     .arg(jobCount)
+                                                     .arg(jobCount == 1 ? QString() : QStringLiteral("s"))
+                                               : state;
+
+                       auto* right = lerp::kit::ui::HStack()
+                                         .align(FlexAlign::Center)
+                                         .spacing(Tokens::Space::Xs)
+                                         .children(
+                                             lerp::kit::ui::Child(
+                                                 isDef ? static_cast<QQuickItem*>(makeStatusPill(
+                                                             QStringLiteral("Default"), ColorRole::AccentSubtle, ColorRole::Accent))
+                                                       : static_cast<QQuickItem*>(makeActionButton(
+                                                             QStringLiteral("Set Default"), ButtonVariant::Utility,
+                                                             [safePr, name]() {
+                                                               if (safePr) safePr->setDefaultPrinter(name);
+                                                             },
+                                                             Tokens::ControlSize::Sm)),
+                                                 0.0),
+                                             lerp::kit::ui::Child(
+                                                 makeActionButton(
+                                                     QStringLiteral("Test Page"), ButtonVariant::Utility,
+                                                     [safeBe, name, toast]() {
+                                                       if (!safeBe) return;
+                                                       safeBe->printTestPageAsync(name, [toast, name](bool ok, const QString& err) {
+                                                         if (!toast) return;
+                                                         toast(ok ? QStringLiteral("Test page sent to %1").arg(name)
+                                                                  : (err.isEmpty() ? QStringLiteral("Failed to queue test page") : err));
+                                                       });
+                                                     },
+                                                     Tokens::ControlSize::Sm),
+                                                 0.0),
+                                             lerp::kit::ui::Child(
+                                                 makeActionButton(
+                                                     paused ? QStringLiteral("Resume") : QStringLiteral("Pause"),
+                                                     ButtonVariant::Utility,
+                                                     [safePr, name, paused]() {
+                                                       if (safePr) safePr->setPrinterPaused(name, !paused);
+                                                     },
+                                                     Tokens::ControlSize::Sm),
+                                                 0.0),
+                                             lerp::kit::ui::Child(
+                                                 makeActionButton(
+                                                     QStringLiteral("Cancel Jobs"), ButtonVariant::Utility,
+                                                     [safePr, name]() {
+                                                       if (safePr) safePr->cancelAllJobs(name);
+                                                     },
+                                                     Tokens::ControlSize::Sm),
+                                                 0.0))
+                                         .get();
+                       addActionRow(safePrintersGroup, name, sub, right, IconId::Printer);
+                     }
+                     relayoutAncestors(safePrintersGroup);
+                   });
   pr->refreshStatus();
 }
 
