@@ -1236,6 +1236,8 @@ void buildWifiDetailsPage(FlexItem* root, PageContext& ctx) {
 // Bluetooth Page
 void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<Window> safeWin(ctx.win);
 
   auto* noAdapterCard = makeStatusCard(
       root, IconId::Bluetooth, QStringLiteral("No Bluetooth adapter found"),
@@ -1244,38 +1246,73 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
 
   auto* topGroup = makeGroup(root);
   auto* powerRow = addSwitchRow(topGroup, QStringLiteral("Bluetooth"), QStringLiteral("Turned off"),
-                                false, [be](bool on) { be->setBluetoothPowered(on); }, IconId::Bluetooth);
+                                false, [safeBe](bool on) {
+                                  if (safeBe) safeBe->setBluetoothPowered(on);
+                                },
+                                IconId::Bluetooth);
+
+  auto hostNamePtr = std::make_shared<QString>(resolveHostName());
+  auto* discoverGroup = makeGroup(root);
+  auto* discoverRow = addActionRow(
+      discoverGroup, QStringLiteral("Discoverability"),
+      QStringLiteral("Visible as \"%1\" while Bluetooth settings are open").arg(*hostNamePtr),
+      nullptr, IconId::Info);
+  discoverGroup->setVisibleInLayout(false);
 
   auto* offCard = makeStatusCard(
       root, IconId::Bluetooth, QStringLiteral("Bluetooth is turned off"),
       QStringLiteral("Turn on Bluetooth to connect headphones, keyboards, mice, and controllers."),
-      QStringLiteral("Turn on Bluetooth"), [be]() { be->setBluetoothPowered(true); });
+      QStringLiteral("Turn on Bluetooth"), [safeBe]() {
+        if (safeBe) safeBe->setBluetoothPowered(true);
+      });
   offCard->setVisibleInLayout(false);
 
   auto* myGroup = makeGroup(root, QStringLiteral("My Devices"));
   myGroup->setVisibleInLayout(false);
 
-  auto btScanAction = makeSpinnerAction(QStringLiteral("Scan"), [be]() {
-    be->setBluetoothDiscovering(!be->bluetoothState().discovering);
+  auto btScanAction = makeSpinnerAction(QStringLiteral("Scan"), [safeBe]() {
+    if (SettingsBackend* b = safeBe.data()) {
+      b->setBluetoothDiscovering(!b->bluetoothState().discovering);
+    }
   });
 
   auto* nearbyGroup = makeGroup(root, QStringLiteral("Nearby Devices"), btScanAction.container);
   nearbyGroup->setVisibleInLayout(false);
 
-  const QString hostName = QHostInfo::localHostName();
+  QPointer<Card> safeNoAdapter(noAdapterCard);
+  QPointer<PreferencesGroup> safeTopGroup(topGroup);
+  QPointer<PreferencesGroup> safeDiscoverGroup(discoverGroup);
+  QPointer<ActionRow> safeDiscoverRow(discoverRow);
+  QPointer<Card> safeOffCard(offCard);
+  QPointer<SwitchRow> safePowerRow(powerRow);
+  QPointer<PreferencesGroup> safeMyGroup(myGroup);
+  QPointer<PreferencesGroup> safeNearbyGroup(nearbyGroup);
 
-  auto populate = [be, noAdapterCard, topGroup, offCard, powerRow, btScanAction,
-                   myGroup, nearbyGroup, hostName, ctx]() {
-    const auto& st = be->bluetoothState();
-    noAdapterCard->setVisibleInLayout(!st.available);
-    topGroup->setVisibleInLayout(st.available);
-    offCard->setVisibleInLayout(st.available && !st.powered);
-    myGroup->setVisibleInLayout(st.available && st.powered);
-    nearbyGroup->setVisibleInLayout(st.available && st.powered);
+  auto syncDiscoverText = [hostNamePtr, safeDiscoverRow]() {
+    if (safeDiscoverRow) {
+      safeDiscoverRow->setSubtitle(
+          QStringLiteral("Visible as \"%1\" while Bluetooth settings are open").arg(*hostNamePtr));
+    }
+  };
 
-    powerRow->setChecked(st.powered);
+  auto populate = [safeBe, safeWin, safeNoAdapter, safeTopGroup, safeDiscoverGroup,
+                   safeOffCard, safePowerRow, btScanAction, safeMyGroup, safeNearbyGroup,
+                   hostNamePtr, syncDiscoverText, ctx]() {
+    if (!safeBe || !safeNoAdapter || !safeTopGroup || !safeDiscoverGroup ||
+        !safeOffCard || !safePowerRow || !safeMyGroup || !safeNearbyGroup) {
+      return;
+    }
+    const auto& st = safeBe->bluetoothState();
+    safeNoAdapter->setVisibleInLayout(!st.available);
+    safeTopGroup->setVisibleInLayout(st.available);
+    safeDiscoverGroup->setVisibleInLayout(st.available && st.powered);
+    safeOffCard->setVisibleInLayout(st.available && !st.powered);
+    safeMyGroup->setVisibleInLayout(st.available && st.powered);
+    safeNearbyGroup->setVisibleInLayout(st.available && st.powered);
+
+    safePowerRow->setChecked(st.powered);
     if (!st.powered) {
-      powerRow->setSubtitle(QStringLiteral("Turned off"));
+      safePowerRow->setSubtitle(QStringLiteral("Turned off"));
     } else {
       QString connName;
       int connCount = 0;
@@ -1286,20 +1323,20 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
         }
       }
       if (connCount > 0) {
-        powerRow->setSubtitle(connCount == 1 && !connName.isEmpty()
-                                  ? QStringLiteral("Connected to %1").arg(connName)
-                                  : QStringLiteral("%1 connected").arg(connCount));
+        safePowerRow->setSubtitle(connCount == 1 && !connName.isEmpty()
+                                      ? QStringLiteral("Connected to %1").arg(connName)
+                                      : QStringLiteral("%1 connected").arg(connCount));
       } else {
-        powerRow->setSubtitle(QStringLiteral("Discoverable as %1")
-                                  .arg(hostName.isEmpty() ? QStringLiteral("this computer") : hostName));
+        safePowerRow->setSubtitle(QStringLiteral("Visible as \"%1\"").arg(*hostNamePtr));
       }
+      syncDiscoverText();
     }
     btScanAction.setBusy(st.discovering, QStringLiteral("Stop scan"), QStringLiteral("Scan"), false);
 
     if (!st.available || !st.powered) return;
 
-    myGroup->clearRows();
-    nearbyGroup->clearRows();
+    safeMyGroup->clearRows();
+    safeNearbyGroup->clearRows();
     int myCount = 0;
     int nearCount = 0;
 
@@ -1311,6 +1348,7 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
                 : (d.icon.contains(QStringLiteral("game")) ? IconId::Gamepad : IconId::Bluetooth)));
 
       if (d.paired || d.connected) {
+        const QString displayName = d.name.isEmpty() ? d.mac : d.name;
         auto* infoBtn = makeIconButton(IconId::Info, [nav = ctx.navigate, d]() {
           QVariantMap props;
           props.insert(QStringLiteral("path"), d.path);
@@ -1320,10 +1358,24 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
           props.insert(QStringLiteral("connected"), d.connected);
           props.insert(QStringLiteral("battery"), d.battery);
           nav(QStringLiteral("bt-device"), props);
-        }, Tokens::ControlSize::Sm, 14.0, ButtonVariant::Ghost);
-        auto* delBtn = makeIconButton(IconId::Trash, [be, p = d.path]() {
-          be->removeBluetoothDevice(p);
-        }, Tokens::ControlSize::Sm, 14.0, ButtonVariant::Ghost);
+        }, Tokens::ControlSize::Sm, Tokens::Type::Body, ButtonVariant::Ghost);
+
+        auto* delBtn = makeIconButton(
+            IconId::Trash,
+            [safeWin, safeBe, p = d.path, displayName, showToast = ctx.showToast]() {
+              showDestructiveConfirmDialog(
+                  safeWin, IconId::Trash,
+                  QStringLiteral("Remove %1?").arg(displayName),
+                  QStringLiteral("This device will be unpaired and removed from My Devices."),
+                  QStringLiteral("Remove"),
+                  [safeWin, safeBe, p, displayName, showToast]() {
+                    if (safeBe) {
+                      safeBe->removeBluetoothDevice(p);
+                      if (safeWin && showToast) showToast(QStringLiteral("Removed %1").arg(displayName));
+                    }
+                  });
+            },
+            Tokens::ControlSize::Sm, Tokens::Type::Body, ButtonVariant::Ghost);
 
         auto* right = lerp::kit::ui::HStack()
                           .align(FlexAlign::Center)
@@ -1334,7 +1386,9 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
                               }),
                               lerp::kit::ui::Child(makeActionButton(d.connected ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
                                                                     ButtonVariant::Utility,
-                                                                    [be, p = d.path, c = d.connected]() { be->connectBluetoothDevice(p, !c); },
+                                                                    [safeBe, p = d.path, c = d.connected]() {
+                                                                      if (safeBe) safeBe->connectBluetoothDevice(p, !c);
+                                                                    },
                                                                     Tokens::ControlSize::Sm),
                                                    0.0),
                               lerp::kit::ui::Child(infoBtn, 0.0),
@@ -1345,29 +1399,50 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
             ? (d.battery >= 0 ? QStringLiteral("Connected · %1% battery").arg(d.battery)
                               : QStringLiteral("Connected"))
             : QStringLiteral("Paired");
-        addActionRow(myGroup, d.name.isEmpty() ? d.mac : d.name, sub, right, ic);
+        addActionRow(safeMyGroup, displayName, sub, right, ic);
         ++myCount;
       } else if (nearCount < 24) {
         auto* pairBtn = makeActionButton(QStringLiteral("Pair"), ButtonVariant::Utility,
-                                         [be, p = d.path]() { be->pairBluetoothDevice(p); },
+                                         [safeBe, p = d.path]() {
+                                           if (safeBe) safeBe->pairBluetoothDevice(p);
+                                         },
                                          Tokens::ControlSize::Sm);
-        addActionRow(nearbyGroup, d.name.isEmpty() ? d.mac : d.name, d.mac, pairBtn, ic);
+        addActionRow(safeNearbyGroup, d.name.isEmpty() ? d.mac : d.name, d.mac, pairBtn, ic);
         ++nearCount;
       }
     }
 
     if (myCount == 0) {
-      addEmptyStatusRow(myGroup, IconId::Bluetooth, QStringLiteral("No paired devices"));
+      addEmptyStatusRow(safeMyGroup, IconId::Bluetooth, QStringLiteral("No paired devices"));
     }
     if (nearCount == 0) {
       if (st.discovering) {
-        addLoadingRow(nearbyGroup, QStringLiteral("Scanning for nearby devices…"));
+        addLoadingRow(safeNearbyGroup, QStringLiteral("Scanning for nearby devices…"));
       } else {
-        addEmptyStatusRow(nearbyGroup, IconId::Bluetooth, QStringLiteral("No nearby devices"),
+        addEmptyStatusRow(safeNearbyGroup, IconId::Bluetooth, QStringLiteral("No nearby devices"),
                           QStringLiteral("Click Scan to discover nearby devices."));
       }
     }
   };
+
+  if (auto* sys = be->sysInfo()) {
+    QObject::connect(sys, &SystemInfo::aboutInfoReady, ctx.pageScope,
+                     [hostNamePtr, syncDiscoverText, safePowerRow, safeBe](const QVariantMap& info) {
+                       const QString got = info.value(QStringLiteral("hostname")).toString().trimmed();
+                       if (got.isEmpty() || got == *hostNamePtr) return;
+                       *hostNamePtr = got;
+                       syncDiscoverText();
+                       if (safePowerRow && safeBe && safeBe->bluetoothState().powered) {
+                         const auto& devs = safeBe->bluetoothState().devices;
+                         const bool anyConn = std::any_of(devs.begin(), devs.end(),
+                                                          [](const auto& d) { return d.connected; });
+                         if (!anyConn) {
+                           safePowerRow->setSubtitle(QStringLiteral("Visible as \"%1\"").arg(*hostNamePtr));
+                         }
+                       }
+                     });
+    sys->refreshAboutInfo();
+  }
 
   QObject::connect(be, &SettingsBackend::bluetoothReady, ctx.pageScope, populate);
   be->refreshBluetooth();
@@ -1377,6 +1452,9 @@ void buildBluetoothPage(FlexItem* root, PageContext& ctx) {
 void buildBluetoothDevicePage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* btb = be->bluetoothBridge();
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<BluetoothBridge> safeBtb(btb);
+  QPointer<Window> safeWin(ctx.win);
   const QString path = ctx.props.value(QStringLiteral("path")).toString();
   const QString mac = ctx.props.value(QStringLiteral("address")).toString();
   const QString name = ctx.props.value(QStringLiteral("name")).toString();
@@ -1390,35 +1468,33 @@ void buildBluetoothDevicePage(FlexItem* root, PageContext& ctx) {
   auto* trustSw = addSwitchRow(group, QStringLiteral("Trusted Device"),
                                QStringLiteral("Allow automatic reconnection without re-authorizing"),
                                ctx.props.value(QStringLiteral("trusted")).toBool(),
-                               [btb, mac](bool on) { btb->btSetTrusted(mac, on); },
+                               [safeBtb, mac](bool on) {
+                                 if (safeBtb) safeBtb->btSetTrusted(mac, on);
+                               },
                                IconId::Shield);
 
   auto* dangerGroup = makeGroup(root);
   addButtonRow(dangerGroup, QStringLiteral("Forget This Device"), RowTone::Destructive,
-               [win = ctx.win, be, path, name, nav = ctx.navigate]() {
-                 showAlertDialog(win, {
-                     .icon = IconId::Trash,
-                     .heading = QStringLiteral("Forget %1?").arg(name.isEmpty() ? QStringLiteral("device") : name),
-                     .body = QStringLiteral("This device will be unpaired and removed from My Devices."),
-                     .responses = {
-                         {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
-                         {QStringLiteral("forget"), QStringLiteral("Forget"), RowTone::Destructive, true},
-                     },
-                     .onResponse = [be, path, nav](const QString& id) {
-                       if (id == QLatin1String("forget")) {
-                         be->removeBluetoothDevice(path);
-                         nav(QStringLiteral("bluetooth"), {});
-                       }
-                     },
-                 });
+               [safeWin, safeBe, path, name, nav = ctx.navigate]() {
+                 showDestructiveConfirmDialog(
+                     safeWin, IconId::Trash,
+                     QStringLiteral("Forget %1?").arg(name.isEmpty() ? QStringLiteral("device") : name),
+                     QStringLiteral("This device will be unpaired and removed from My Devices."),
+                     QStringLiteral("Forget"),
+                     [safeBe, path, nav]() {
+                       if (safeBe) safeBe->removeBluetoothDevice(path);
+                       nav(QStringLiteral("bluetooth"), {});
+                     });
                },
                IconId::Trash);
 
+  QPointer<Label> safeBatLbl(batLbl);
+  QPointer<SwitchRow> safeTrustSw(trustSw);
   QObject::connect(btb, &BluetoothBridge::btDeviceInfoReady, ctx.pageScope,
-                   [mac, batLbl, trustSw](const QString& gotMac, const lerp::core::BluetoothDeviceInfo& info) {
+                   [mac, safeBatLbl, safeTrustSw](const QString& gotMac, const lerp::core::BluetoothDeviceInfo& info) {
                      if (gotMac != mac) return;
-                     trustSw->setChecked(info.trusted);
-                     if (info.battery >= 0) batLbl->setText(QStringLiteral("%1%").arg(info.battery));
+                     if (safeTrustSw) safeTrustSw->setChecked(info.trusted);
+                     if (safeBatLbl && info.battery >= 0) safeBatLbl->setText(QStringLiteral("%1%").arg(info.battery));
                    });
   if (!mac.isEmpty()) btb->refreshBtInfo(mac);
 }
