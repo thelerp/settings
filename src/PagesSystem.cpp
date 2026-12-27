@@ -897,515 +897,660 @@ void buildPrivacyHistoryPage(FlexItem* root, PageContext& ctx) {
 
 // Users & Password Page
 void buildUsersPage(FlexItem* root, PageContext& ctx) {
-  auto* acc = ctx.backend->accounts();
-  auto* sec = ctx.backend->security();
+  auto* be = ctx.backend;
+  auto* acc = be->accounts();
+  auto* sec = be->security();
   const QString curUser = SettingsBackend::currentUserName();
+  auto selfUidState = std::make_shared<qint64>(static_cast<qint64>(::getuid()));
+  auto selfUserState = std::make_shared<QString>(curUser);
 
-  auto* g1 = makeGroup(root, QStringLiteral("Current Account"));
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<AccountsBridge> safeAcc(acc);
+  QPointer<SecurityBridge> safeSec(sec);
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  auto* polkitNotice =
+      lerp::kit::ui::InlineMessage(
+          QStringLiteral("Account changes, role updates, and user management will prompt for administrator authorization (Polkit)."))
+          .tone(MessageTone::Info)
+          .title(QStringLiteral("Administrator Authorization"))
+          .icon(IconId::ShieldLock)
+          .get();
+  root->addChild(polkitNotice, 0.0);
+
+  auto* curGroup = makeGroup(root, QStringLiteral("Current Account"));
   Avatar* curAvatar = nullptr;
   Chip* rolePill = nullptr;
+  auto* changePhotoBtn = makeActionButton(
+      QStringLiteral("Change Photo…"), ButtonVariant::Utility,
+      [safeWin, safeAcc, selfUidState]() {
+        if (!safeWin || !safeAcc) return;
+        showFileChooser(safeWin, {
+            .mode = FileChooserMode::OpenFile,
+            .title = QStringLiteral("Choose Profile Photo"),
+            .acceptLabel = QStringLiteral("Select"),
+            .currentFolder = {},
+            .currentName = {},
+            .filters = {
+                {QStringLiteral("Images"),
+                 {QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
+                  QStringLiteral("*.webp"), QStringLiteral("*.gif"), QStringLiteral("*.bmp")}},
+            },
+            .onAccept = [safeAcc, selfUidState](const QStringList& paths) {
+              if (!safeAcc || paths.isEmpty()) return;
+              safeAcc->setIconFile(*selfUidState, paths.first());
+            },
+            .onCancel = {},
+        });
+      },
+      Tokens::ControlSize::Sm);
+
+  auto* profileSuffix = lerp::kit::ui::HStack()
+                            .align(FlexAlign::Center)
+                            .spacing(Tokens::Space::Sm)
+                            .children(lerp::kit::ui::Chip(QStringLiteral("Checking…")).ref(rolePill),
+                                      lerp::kit::ui::Child(changePhotoBtn, 0.0))
+                            .get();
+
   auto* accountRow = lerp::kit::ui::ActionRow(curUser)
                          .subtitle(QStringLiteral("@") + curUser)
                          .prefix(lerp::kit::ui::Avatar(curUser, Tokens::ControlSize::HeroBtn).ref(curAvatar))
-                         .suffix(lerp::kit::ui::Chip(QStringLiteral("Checking…")).ref(rolePill))
+                         .suffix(lerp::kit::ui::Child(profileSuffix, 0.0))
                          .get();
-  g1->addRow(accountRow);
+  curGroup->addRow(accountRow);
 
-  addActionRow(g1, QStringLiteral("Login password"),
-               QStringLiteral("Change your account password in an interactive terminal"),
+  EntryRow* displayNameEntry = nullptr;
+  auto* nameRow = lerp::kit::ui::EntryRow(QStringLiteral("Display Name"))
+                      .text(curUser)
+                      .placeholder(QStringLiteral("Enter full name"))
+                      .showApply(true)
+                      .ref(displayNameEntry)
+                      .get();
+  QPointer<EntryRow> safeNameEntry(displayNameEntry);
+  nameRow->setOnTextChanged([safeNameEntry](const QString&) {
+    if (safeNameEntry) safeNameEntry->setErrorText({});
+  });
+  nameRow->setOnApply([safeAcc, safeNameEntry, selfUidState](const QString& rawName) {
+    if (!safeAcc || !safeNameEntry) return;
+    const QString trimmed = rawName.trimmed();
+    if (!AccountsBridge::isValidFullName(trimmed)) {
+      safeNameEntry->setErrorText(QStringLiteral("Full name contains invalid characters or is too long."));
+      return;
+    }
+    safeNameEntry->setErrorText({});
+    safeAcc->setRealName(*selfUidState, trimmed);
+  });
+  curGroup->addRow(nameRow);
+
+  auto openPasswordModal = [safeWin, safeBe, toast = ctx.showToast]() {
+    if (!safeWin || !safeBe) return;
+    EntryRow* curPwRow = nullptr;
+    EntryRow* newPwRow = nullptr;
+    EntryRow* confirmPwRow = nullptr;
+    Label* errLbl = nullptr;
+    Spinner* sp = nullptr;
+    Button* submitBtn = nullptr;
+    Button* cancelBtn = nullptr;
+
+    auto* card =
+        lerp::kit::ui::VStack()
+            .bg(ColorRole::SidebarBg, Tokens::Radius::Window)
+            .padding(Tokens::Space::Xl, Tokens::Space::Xl)
+            .spacing(Tokens::Space::Md)
+            .children(
+                lerp::kit::ui::Text(QStringLiteral("Change Password"))
+                    .font(Tokens::Type::Title, QFont::DemiBold)
+                    .color(ColorRole::Text),
+                lerp::kit::ui::Text(QStringLiteral("Enter your current password and choose a new login password."))
+                    .fontSize(Tokens::Type::BodySm)
+                    .color(ColorRole::TextMuted)
+                    .wrap(true),
+                lerp::kit::ui::PreferencesGroup()
+                    .rows(
+                        lerp::kit::ui::EntryRow(QStringLiteral("Current Password"))
+                            .placeholder(QStringLiteral("Current password"))
+                            .passwordMode(true)
+                            .ref(curPwRow),
+                        lerp::kit::ui::EntryRow(QStringLiteral("New Password"))
+                            .placeholder(QStringLiteral("New password"))
+                            .passwordMode(true)
+                            .ref(newPwRow),
+                        lerp::kit::ui::EntryRow(QStringLiteral("Confirm Password"))
+                            .placeholder(QStringLiteral("Re-enter new password"))
+                            .passwordMode(true)
+                            .ref(confirmPwRow)),
+                lerp::kit::ui::Text()
+                    .fontSize(Tokens::Type::Caption)
+                    .color(ColorRole::Danger)
+                    .wrap(true)
+                    .visible(false)
+                    .ref(errLbl),
+                lerp::kit::ui::HStack()
+                    .align(FlexAlign::Center)
+                    .justify(FlexJustify::End)
+                    .spacing(Tokens::Space::Sm)
+                    .children(
+                        lerp::kit::ui::Spinner(Tokens::Type::Body).spinning(false).visible(false).ref(sp),
+                        lerp::kit::ui::Button(QStringLiteral("Cancel"))
+                            .variant(ButtonVariant::Subtle)
+                            .controlHeight(Tokens::ControlSize::Lg)
+                            .radius(Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md))
+                            .ref(cancelBtn),
+                        lerp::kit::ui::Button(QStringLiteral("Change Password"))
+                            .variant(ButtonVariant::Primary)
+                            .controlHeight(Tokens::ControlSize::Lg)
+                            .radius(Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md))
+                            .ref(submitBtn)))
+            .get();
+
+    QPointer<FlexItem> safeCard(card);
+    QPointer<EntryRow> safeCur(curPwRow);
+    QPointer<EntryRow> safeNew(newPwRow);
+    QPointer<EntryRow> safeConfirm(confirmPwRow);
+    QPointer<Label> safeErr(errLbl);
+    QPointer<Spinner> safeSp(sp);
+    QPointer<Button> safeSubmit(submitBtn);
+    QPointer<Button> safeCancel(cancelBtn);
+
+    auto showError = [safeErr, safeCard](const QString& msg) {
+      if (!safeErr) return;
+      safeErr->setText(msg);
+      safeErr->setVisibleInLayout(!msg.isEmpty());
+      if (safeCard) {
+        syncModalCardHeight(safeCard, kModalDialogWidth);
+      } else {
+        relayoutAncestors(safeErr);
+      }
+    };
+
+    cancelBtn->setOnClick([safeWin]() {
+      if (safeWin) safeWin->hideOverlay();
+    });
+
+    auto doSubmit = [safeWin, safeCard, safeBe, safeCur, safeNew, safeConfirm, safeSp, safeSubmit,
+                     safeCancel, showError, toast]() {
+      if (!safeBe || !safeCur || !safeNew || !safeConfirm) return;
+      const QString curPw = safeCur->text();
+      const QString nextPw = safeNew->text();
+      const QString confPw = safeConfirm->text();
+      if (nextPw.isEmpty()) {
+        showError(QStringLiteral("New password cannot be empty."));
+        return;
+      }
+      if (nextPw != confPw) {
+        showError(QStringLiteral("New password and confirmation do not match."));
+        return;
+      }
+      showError({});
+      if (safeSubmit) safeSubmit->setEnabled(false);
+      if (safeCancel) safeCancel->setEnabled(false);
+      if (safeSp) {
+        safeSp->setVisible(true);
+        safeSp->setSpinning(true);
+      }
+      safeBe->changePasswordAsync(curPw, nextPw,
+                                  [safeWin, safeCard, safeSp, safeSubmit, safeCancel, showError, toast](
+                                      bool ok, const QString& err) {
+                                    if (safeSp) {
+                                      safeSp->setSpinning(false);
+                                      safeSp->setVisible(false);
+                                    }
+                                    if (safeSubmit) safeSubmit->setEnabled(true);
+                                    if (safeCancel) safeCancel->setEnabled(true);
+                                    if (ok) {
+                                      if (safeWin && safeCard) safeWin->hideOverlay();
+                                      if (safeWin && toast) toast(QStringLiteral("Password updated"));
+                                    } else {
+                                      showError(err.isEmpty() ? QStringLiteral("Password change failed") : err);
+                                    }
+                                  });
+    };
+
+    submitBtn->setOnClick(doSubmit);
+    confirmPwRow->setOnApply([doSubmit](const QString&) { doSubmit(); });
+
+    presentModalCard(safeWin, card, kModalDialogWidth);
+  };
+
+  addActionRow(curGroup, QStringLiteral("Password"),
+               QStringLiteral("Change your account login password"),
                makeActionButton(QStringLiteral("Change…"), ButtonVariant::Utility,
-                                []() { SettingsBackend::openTerminalCommand(QStringLiteral("passwd")); },
-                                Tokens::ControlSize::Sm),
+                                openPasswordModal, Tokens::ControlSize::Sm),
                IconId::Key);
 
-  auto* fpVal = addValueRow(g1, QStringLiteral("Fingerprint (fprintd)"),
-                            QStringLiteral("Checking…"),
-                            QStringLiteral("Biometric unlock for login and Polkit prompts"),
-                            IconId::Fingerprint);
+  auto openEnrollModal = [safeWin, safeBe, safeSec, safeScope, selfUserState, toast = ctx.showToast]() {
+    if (!safeWin || !safeBe) return;
+    Label* titleLbl = nullptr;
+    Label* statusLbl = nullptr;
+    Spinner* sp = nullptr;
+    ScrollView* logScroll = nullptr;
+    Button* closeBtn = nullptr;
 
-  auto* g2 = makeGroup(root, QStringLiteral("All Accounts"));
-  addLoadingRow(g2, QStringLiteral("Loading user accounts…"));
+    auto* logFrame = lerp::kit::ui::Box()
+                         .bg(ColorRole::Surface, Tokens::Radius::Md)
+                         .fixedHeight(kEnrollLogHeight)
+                         .children(lerp::kit::ui::ScrollView()
+                                       .contentPadding(Tokens::Space::Md)
+                                       .contentSpacing(Tokens::Space::Xs)
+                                       .ref(logScroll)
+                                       .grow(1.0))
+                         .get();
 
-  QObject::connect(acc, &AccountsBridge::usersReady, ctx.pageScope,
-                   [curAvatar, accountRow, rolePill, g2, curUser](const QVariantMap& info) {
-                     const QVariantList users = info.value(QStringLiteral("users")).toList();
-                     g2->clearRows();
-                     int count = 0;
-                     for (const QVariant& v : users) {
-                       const QVariantMap u = v.toMap();
-                       const QString uname = u.value(QStringLiteral("user"),
-                                                     u.value(QStringLiteral("username"))).toString();
-                       const QString rname = u.value(QStringLiteral("fullName"),
-                                                     u.value(QStringLiteral("realName"), uname)).toString();
-                       const bool admin = u.value(QStringLiteral("isAdmin")).toBool();
-                       const bool self = u.value(QStringLiteral("isSelf")).toBool();
-                       const QString display = rname.isEmpty() ? uname : rname;
-                       if (self) {
-                         curAvatar->setText(display);
-                         accountRow->setTitle(display);
-                         accountRow->setSubtitle(QStringLiteral("@") + uname);
-                         rolePill->setText(admin ? QStringLiteral("Administrator") : QStringLiteral("Standard"));
-                       }
-                       auto* row = lerp::kit::ui::ActionRow(display)
-                                       .subtitle(QStringLiteral("@") + uname)
-                                       .prefix(lerp::kit::ui::Avatar(display, Tokens::ControlSize::Md))
-                                       .suffix(makeStatusPill(admin ? QStringLiteral("Admin") : QStringLiteral("Standard")))
-                                       .get();
-                       g2->addRow(row);
-                       ++count;
+    auto* card =
+        lerp::kit::ui::VStack()
+            .bg(ColorRole::SidebarBg, Tokens::Radius::Window)
+            .padding(Tokens::Space::Xl, Tokens::Space::Xl)
+            .spacing(Tokens::Space::Md)
+            .children(
+                lerp::kit::ui::HStack()
+                    .align(FlexAlign::Center)
+                    .spacing(Tokens::Space::Sm)
+                    .children(
+                        lerp::kit::ui::Icon(IconId::Fingerprint)
+                            .iconSize(Tokens::ControlSize::ToolbarIcon)
+                            .color(ColorRole::Accent),
+                        lerp::kit::ui::Text(QStringLiteral("Enroll Fingerprint"))
+                            .font(Tokens::Type::Title, QFont::DemiBold)
+                            .color(ColorRole::Text)
+                            .ref(titleLbl)
+                            .grow(1.0),
+                        lerp::kit::ui::Spinner(Tokens::Type::Title).spinning(true).color(ColorRole::Accent).ref(sp)),
+                lerp::kit::ui::Text(QStringLiteral("Place your right index finger on the sensor repeatedly until enrollment completes."))
+                    .fontSize(Tokens::Type::BodySm)
+                    .color(ColorRole::TextMuted)
+                    .wrap(true)
+                    .ref(statusLbl),
+                lerp::kit::ui::Child(logFrame, 0.0),
+                lerp::kit::ui::HStack()
+                    .justify(FlexJustify::End)
+                    .children(
+                        lerp::kit::ui::Button(QStringLiteral("Cancel"))
+                            .variant(ButtonVariant::Subtle)
+                            .controlHeight(Tokens::ControlSize::Lg)
+                            .radius(Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md))
+                            .ref(closeBtn)))
+            .get();
+
+    QPointer<FlexItem> safeCard(card);
+    QPointer<Label> safeTitle(titleLbl);
+    QPointer<Label> safeStatus(statusLbl);
+    QPointer<Spinner> safeSp(sp);
+    QPointer<FlexItem> safeLogContent(logScroll->content());
+    QPointer<Button> safeClose(closeBtn);
+
+    closeBtn->setOnClick([safeWin]() {
+      if (safeWin) safeWin->hideOverlay();
+    });
+
+    presentModalCard(safeWin, card, kModalDialogWidth, kModalMinHeight, [safeBe]() {
+      if (safeBe) safeBe->cancelFingerprintEnroll();
+    });
+
+    safeBe->enrollFingerprintAsync(
+        *selfUserState, QStringLiteral("right-index-finger"),
+        [safeLogContent, safeStatus](const QString& line) {
+          if (safeStatus) safeStatus->setText(line);
+          if (safeLogContent) {
+            auto* entry = lerp::kit::ui::Text(line)
+                              .fontSize(Tokens::Type::Caption)
+                              .color(ColorRole::TextSecondary)
+                              .wrap(true)
+                              .get();
+            safeLogContent->addChild(entry, 0.0);
+            relayoutAncestors(safeLogContent);
+          }
+        },
+        [safeWin, safeCard, safeScope, safeTitle, safeStatus, safeSp, safeClose, safeSec, toast](
+            bool ok, const QString& err) {
+          if (!safeWin || !safeCard) return;
+          if (safeSp) {
+            safeSp->setSpinning(false);
+            safeSp->setVisible(false);
+          }
+          if (safeClose) safeClose->setText(QStringLiteral("Close"));
+          if (ok) {
+            if (safeTitle) safeTitle->setText(QStringLiteral("Fingerprint Enrolled"));
+            if (safeStatus) {
+              safeStatus->setText(QStringLiteral("Enrollment completed successfully."));
+              safeStatus->setColorRole(ColorRole::Success);
+            }
+            if (safeScope && safeSec) safeSec->refreshFingerprint();
+            if (toast) toast(QStringLiteral("Fingerprint enrolled"));
+          } else {
+            if (safeTitle) safeTitle->setText(QStringLiteral("Enrollment Failed"));
+            if (safeStatus) {
+              safeStatus->setText(err.isEmpty() ? QStringLiteral("Fingerprint enrollment did not complete.") : err);
+              safeStatus->setColorRole(ColorRole::Danger);
+            }
+          }
+        });
+  };
+
+  auto* enrollBtn = makeActionButton(QStringLiteral("Enroll…"), ButtonVariant::Utility,
+                                     openEnrollModal, Tokens::ControlSize::Sm);
+  enrollBtn->setVisibleInLayout(false);
+
+  auto* removeFpBtn = makeActionButton(
+      QStringLiteral("Remove…"), ButtonVariant::Utility,
+      [safeWin, safeSec, selfUserState]() {
+        if (!safeWin || !safeSec) return;
+        showDestructiveConfirmDialog(
+            safeWin, IconId::Fingerprint, QStringLiteral("Remove Enrolled Fingerprints?"),
+            QStringLiteral("All enrolled fingerprints for this account will be deleted. You can still sign in with your password."),
+            QStringLiteral("Remove"), [safeSec, selfUserState]() {
+              if (safeSec) safeSec->deleteFingerprints(*selfUserState);
+            });
+      },
+      Tokens::ControlSize::Sm);
+  removeFpBtn->setVisibleInLayout(false);
+
+  auto fpPill = makeSemanticPill(QStringLiteral("Checking…"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+  auto* fpSuffix = lerp::kit::ui::HStack()
+                       .align(FlexAlign::Center)
+                       .spacing(Tokens::Space::Sm)
+                       .children(lerp::kit::ui::Child(fpPill.pill, 0.0),
+                                 lerp::kit::ui::Child(enrollBtn, 0.0),
+                                 lerp::kit::ui::Child(removeFpBtn, 0.0))
+                       .get();
+  auto* fpRow = addActionRow(curGroup, QStringLiteral("Fingerprint (fprintd)"),
+                             QStringLiteral("Biometric unlock for login and Polkit prompts"),
+                             fpSuffix, IconId::Fingerprint);
+
+  auto* autoLoginVal = addValueRow(curGroup, QStringLiteral("Automatic Login"),
+                                   formatAutoLoginStatus(AccountsBridge::detectAutoLogin()),
+                                   QStringLiteral("Configured in display manager settings"),
+                                   IconId::Power);
+
+  auto openAddUserModal = [safeWin, safeAcc]() {
+    if (!safeWin || !safeAcc) return;
+    EntryRow* userEntry = nullptr;
+    EntryRow* fullEntry = nullptr;
+    SwitchRow* adminRow = nullptr;
+    Button* cancelBtn = nullptr;
+    Button* createBtn = nullptr;
+
+    auto* card =
+        lerp::kit::ui::VStack()
+            .bg(ColorRole::SidebarBg, Tokens::Radius::Window)
+            .padding(Tokens::Space::Xl, Tokens::Space::Xl)
+            .spacing(Tokens::Space::Md)
+            .children(
+                lerp::kit::ui::Text(QStringLiteral("Add User Account"))
+                    .font(Tokens::Type::Title, QFont::DemiBold)
+                    .color(ColorRole::Text),
+                lerp::kit::ui::Text(QStringLiteral("Create a new local user account on this device."))
+                    .fontSize(Tokens::Type::BodySm)
+                    .color(ColorRole::TextMuted)
+                    .wrap(true),
+                lerp::kit::ui::PreferencesGroup()
+                    .rows(
+                        lerp::kit::ui::EntryRow(QStringLiteral("Username"))
+                            .placeholder(QStringLiteral("e.g. alex"))
+                            .ref(userEntry),
+                        lerp::kit::ui::EntryRow(QStringLiteral("Full Name"))
+                            .placeholder(QStringLiteral("e.g. Alex Rivera"))
+                            .ref(fullEntry),
+                        lerp::kit::ui::SwitchRow(QStringLiteral("Administrator"))
+                            .subtitle(QStringLiteral("Allow modifying system settings and installing software"))
+                            .ref(adminRow)),
+                lerp::kit::ui::HStack()
+                    .justify(FlexJustify::End)
+                    .spacing(Tokens::Space::Sm)
+                    .children(
+                        lerp::kit::ui::Button(QStringLiteral("Cancel"))
+                            .variant(ButtonVariant::Subtle)
+                            .controlHeight(Tokens::ControlSize::Lg)
+                            .radius(Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md))
+                            .ref(cancelBtn),
+                        lerp::kit::ui::Button(QStringLiteral("Add User"))
+                            .variant(ButtonVariant::Primary)
+                            .controlHeight(Tokens::ControlSize::Lg)
+                            .radius(Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md))
+                            .ref(createBtn)))
+            .get();
+
+    QPointer<EntryRow> safeUser(userEntry);
+    QPointer<EntryRow> safeFull(fullEntry);
+    QPointer<SwitchRow> safeAdmin(adminRow);
+
+    userEntry->setOnTextChanged([safeUser](const QString& text) {
+      if (!safeUser) return;
+      const QString trimmed = text.trimmed();
+      if (trimmed.isEmpty() || AccountsBridge::isValidUsername(trimmed)) {
+        safeUser->setErrorText({});
+      } else {
+        safeUser->setErrorText(QStringLiteral("Use lowercase letters, digits, '-' or '_' starting with a letter."));
+      }
+    });
+    fullEntry->setOnTextChanged([safeFull](const QString& text) {
+      if (!safeFull) return;
+      if (AccountsBridge::isValidFullName(text.trimmed())) {
+        safeFull->setErrorText({});
+      } else {
+        safeFull->setErrorText(QStringLiteral("Full name contains invalid characters."));
+      }
+    });
+
+    cancelBtn->setOnClick([safeWin]() {
+      if (safeWin) safeWin->hideOverlay();
+    });
+
+    createBtn->setOnClick([safeWin, safeAcc, safeUser, safeFull, safeAdmin]() {
+      if (!safeAcc || !safeUser || !safeFull || !safeAdmin) return;
+      const QString uname = safeUser->text().trimmed();
+      const QString fname = safeFull->text().trimmed();
+      if (!AccountsBridge::isValidUsername(uname)) {
+        safeUser->setErrorText(QStringLiteral("Enter a valid, non-reserved lowercase username."));
+        return;
+      }
+      if (!AccountsBridge::isValidFullName(fname)) {
+        safeFull->setErrorText(QStringLiteral("Full name contains invalid characters."));
+        return;
+      }
+      safeAcc->createUser(uname, fname, safeAdmin->isChecked());
+      if (safeWin) safeWin->hideOverlay();
+    });
+
+    presentModalCard(safeWin, card, kModalDialogWidth);
+  };
+
+  auto* addUserBtn = makeActionButton(QStringLiteral("Add User…"), ButtonVariant::Utility,
+                                      openAddUserModal, Tokens::ControlSize::Sm);
+  auto* allGroup = makeGroup(root, QStringLiteral("All Accounts"), addUserBtn);
+  addLoadingRow(allGroup, QStringLiteral("Loading user accounts…"));
+
+  QPointer<Avatar> safeCurAvatar(curAvatar);
+  QPointer<ActionRow> safeAccountRow(accountRow);
+  QPointer<Chip> safeRolePill(rolePill);
+  QPointer<Label> safeAutoLoginVal(autoLoginVal);
+  QPointer<PreferencesGroup> safeAllGroup(allGroup);
+  QPointer<ActionRow> safeFpRow(fpRow);
+  QPointer<Button> safeEnrollBtn(enrollBtn);
+  QPointer<Button> safeRemoveFpBtn(removeFpBtn);
+  QPointer<FlexItem> safeFpSuffix(fpSuffix);
+
+  QObject::connect(
+      acc, &AccountsBridge::usersReady, ctx.pageScope,
+      [safeWin, safeAcc, safeCurAvatar, safeAccountRow, safeRolePill, safeNameEntry,
+       safeAutoLoginVal, safeAllGroup, selfUidState, selfUserState, curUser](const QVariantMap& info) {
+        if (info.contains(QStringLiteral("selfUid"))) {
+          *selfUidState = info.value(QStringLiteral("selfUid")).toLongLong();
+        }
+        const QString selfFromInfo = info.value(QStringLiteral("self")).toString().trimmed();
+        if (!selfFromInfo.isEmpty()) *selfUserState = selfFromInfo;
+
+        if (safeAutoLoginVal) {
+          safeAutoLoginVal->setText(formatAutoLoginStatus(info));
+        }
+
+        const QVariantList users = info.value(QStringLiteral("users")).toList();
+        if (!safeAllGroup) return;
+        safeAllGroup->clearRows();
+
+        int count = 0;
+        for (const QVariant& v : users) {
+          const QVariantMap u = v.toMap();
+          const QString uname = u.value(QStringLiteral("user"),
+                                        u.value(QStringLiteral("username"))).toString();
+          const QString rname = u.value(QStringLiteral("fullName"),
+                                        u.value(QStringLiteral("realName"), uname)).toString();
+          const qint64 uid = u.value(QStringLiteral("uid")).toLongLong();
+          const bool admin = u.value(QStringLiteral("isAdmin")).toBool();
+          const bool self = u.value(QStringLiteral("isSelf")).toBool();
+          const QString iconPath = u.value(QStringLiteral("icon")).toString();
+          const QString display = rname.isEmpty() ? uname : rname;
+
+          if (self) {
+            if (uid > 0) *selfUidState = uid;
+            if (!uname.isEmpty()) *selfUserState = uname;
+            if (safeCurAvatar) {
+              safeCurAvatar->setText(display);
+              applyAvatarImage(safeCurAvatar, iconPath);
+            }
+            if (safeAccountRow) {
+              safeAccountRow->setTitle(display);
+              safeAccountRow->setSubtitle(QStringLiteral("@") + uname);
+            }
+            if (safeRolePill) {
+              safeRolePill->setText(admin ? QStringLiteral("Administrator") : QStringLiteral("Standard"));
+            }
+            if (safeNameEntry) {
+              safeNameEntry->setText(rname);
+              safeNameEntry->setErrorText({});
+            }
+          }
+
+          Avatar* rowAvatar = nullptr;
+          Switch* adminSw = nullptr;
+          auto* suffix =
+              lerp::kit::ui::HStack()
+                  .align(FlexAlign::Center)
+                  .spacing(Tokens::Space::Md)
+                  .children(
+                      lerp::kit::ui::HStack()
+                          .align(FlexAlign::Center)
+                          .spacing(Tokens::Space::Sm)
+                          .children(
+                              lerp::kit::ui::Text(QStringLiteral("Administrator"))
+                                  .fontSize(Tokens::Type::Label)
+                                  .color(ColorRole::TextMuted),
+                              lerp::kit::ui::Switch()
+                                  .checked(admin)
+                                  .enabled(!self)
+                                  .ref(adminSw)),
+                      lerp::kit::ui::When(!self, [&]() {
+                        return lerp::kit::ui::Child(
+                            makeActionButton(
+                                QStringLiteral("Remove…"), ButtonVariant::Utility,
+                                [safeWin, safeAcc, uid, display, uname]() {
+                                  if (!safeWin || !safeAcc) return;
+                                  showDestructiveConfirmDialog(
+                                      safeWin, IconId::Trash, QStringLiteral("Remove %1?").arg(display),
+                                      QStringLiteral("Delete account @%1 and its home directory. This action cannot be undone.")
+                                          .arg(uname),
+                                      QStringLiteral("Remove User"), [safeAcc, uid]() {
+                                        if (safeAcc) safeAcc->deleteUser(uid, true);
+                                      });
+                                },
+                                Tokens::ControlSize::Sm),
+                            0.0);
+                      }))
+                  .get();
+
+          adminSw->setOnToggled([safeAcc, uid](bool on) {
+            if (safeAcc) safeAcc->setAccountType(uid, on);
+          });
+
+          auto* row = lerp::kit::ui::ActionRow(display)
+                          .subtitle(self ? QStringLiteral("@%1 · Current account").arg(uname)
+                                         : QStringLiteral("@") + uname)
+                          .prefix(lerp::kit::ui::Avatar(display, Tokens::ControlSize::Md).ref(rowAvatar))
+                          .suffix(lerp::kit::ui::Child(suffix, 0.0))
+                          .get();
+          applyAvatarImage(rowAvatar, iconPath);
+          safeAllGroup->addRow(row);
+          ++count;
+        }
+        if (count == 0) addValueRow(safeAllGroup, QStringLiteral("Account"), curUser, {}, IconId::User);
+      });
+
+  QObject::connect(acc, &AccountsBridge::usersChanged, ctx.pageScope, [safeAcc]() {
+    if (safeAcc) safeAcc->refreshUsers();
+  });
+
+  QObject::connect(acc, &AccountsBridge::operationFinished, ctx.pageScope,
+                   [safeAcc, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (safeAcc) safeAcc->refreshUsers();
+                     if (!toast) return;
+                     if (!ok) {
+                       toast(err.isEmpty() ? QStringLiteral("Account operation failed") : err);
+                       return;
                      }
-                     if (count == 0) addValueRow(g2, QStringLiteral("Account"), curUser, {}, IconId::User);
+                     if (op == QLatin1String("createUser")) toast(QStringLiteral("User account created"));
+                     else if (op == QLatin1String("deleteUser")) toast(QStringLiteral("User account removed"));
+                     else if (op == QLatin1String("setRealName")) toast(QStringLiteral("Display name updated"));
+                     else if (op == QLatin1String("setAccountType")) toast(QStringLiteral("Account role updated"));
+                     else if (op == QLatin1String("setIconFile")) toast(QStringLiteral("Profile photo updated"));
                    });
 
-  QObject::connect(sec, &SecurityBridge::fingerprintReady, ctx.pageScope, [fpVal](const QVariantMap& info) {
-    const bool hasReader = info.value(QStringLiteral("hasReader"),
-                                      info.value(QStringLiteral("available"), false)).toBool();
-    const int enrolled = info.contains(QStringLiteral("fingers"))
-        ? static_cast<int>(info.value(QStringLiteral("fingers")).toStringList().size())
-        : info.value(QStringLiteral("enrolledCount")).toInt();
-    fpVal->setText(!hasReader ? QStringLiteral("No reader")
-                              : (enrolled > 0 ? QStringLiteral("%1 enrolled").arg(enrolled) : QStringLiteral("Ready to enroll")));
+  QObject::connect(sec, &SecurityBridge::fingerprintReady, ctx.pageScope,
+                   [safeFpRow, fpPill, safeEnrollBtn, safeRemoveFpBtn,
+                    safeFpSuffix](const QVariantMap& info) {
+                     const bool hasReader = info.value(QStringLiteral("hasReader"),
+                                                       info.value(QStringLiteral("available"), false)).toBool();
+                     const QString readerName = info.value(QStringLiteral("reader")).toString().trimmed();
+                     const int enrolled = info.contains(QStringLiteral("fingers"))
+                                              ? static_cast<int>(info.value(QStringLiteral("fingers")).toStringList().size())
+                                              : info.value(QStringLiteral("enrolledCount")).toInt();
+
+                     if (!hasReader) {
+                       updateSemanticPill(fpPill, QStringLiteral("No reader"),
+                                          ColorRole::SurfaceHigh, ColorRole::TextMuted);
+                       if (safeFpRow) {
+                         safeFpRow->setSubtitle(QStringLiteral("No fingerprint reader detected"));
+                       }
+                     } else if (enrolled > 0) {
+                       updateSemanticPill(fpPill,
+                                          QStringLiteral("%1 enrolled").arg(enrolled),
+                                          ColorRole::SurfaceHigh, ColorRole::Success);
+                       if (safeFpRow) {
+                         safeFpRow->setSubtitle(readerName.isEmpty()
+                                                    ? QStringLiteral("Biometric unlock enabled")
+                                                    : QStringLiteral("%1 · Biometric unlock enabled").arg(readerName));
+                       }
+                     } else {
+                       updateSemanticPill(fpPill, QStringLiteral("Ready"),
+                                          ColorRole::SurfaceHigh, ColorRole::Warning);
+                       if (safeFpRow) {
+                         safeFpRow->setSubtitle(readerName.isEmpty()
+                                                    ? QStringLiteral("Reader detected · Ready to enroll")
+                                                    : QStringLiteral("%1 · Ready to enroll").arg(readerName));
+                       }
+                     }
+
+                     if (safeEnrollBtn) safeEnrollBtn->setVisibleInLayout(hasReader);
+                     if (safeRemoveFpBtn) safeRemoveFpBtn->setVisibleInLayout(hasReader && enrolled > 0);
+                     if (safeFpSuffix) relayoutAncestors(safeFpSuffix);
+                   });
+
+  QObject::connect(sec, &SecurityBridge::fingerprintChanged, ctx.pageScope, [safeSec]() {
+    if (safeSec) safeSec->refreshFingerprint();
   });
+
+  QObject::connect(sec, &SecurityBridge::operationFinished, ctx.pageScope,
+                   [safeSec, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (op != QLatin1String("deleteFingerprints")) return;
+                     if (safeSec) safeSec->refreshFingerprint();
+                     if (toast) {
+                       toast(ok ? QStringLiteral("Enrolled fingerprints removed")
+                                : (err.isEmpty() ? QStringLiteral("Could not remove fingerprints") : err));
+                     }
+                   });
 
   acc->refreshUsers();
   sec->refreshFingerprint();
 }
-
-// Accessibility Page
-void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
-  auto* be = ctx.backend;
-  auto* a11y = be->a11y();
-  auto* audio = be->audio();
-
-  auto& s = be->settings();
-  auto* g1 = makeGroup(root, QStringLiteral("Vision"));
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("High contrast"))
-          .subtitle(QStringLiteral("Pure black and white surfaces with sharper control boundaries"))
-          .icon(IconId::Contrast, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(s.appearance().highContrast, ctx.pageScope))
-          .get());
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Reduce transparency"))
-          .subtitle(QStringLiteral("Replace frosted blur with solid opaque surfaces"))
-          .bindChecked(SettingsCore::bind(s.glass().reduceTransparency, ctx.pageScope))
-          .get());
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Reduce motion"))
-          .subtitle(QStringLiteral("Disable smooth animations and window transitions"))
-          .bindChecked(SettingsCore::bind(s.appearance().reduceMotion, ctx.pageScope))
-          .get());
-  const int curCursorSz = std::clamp(be->currentCursorSize(), 18, 64);
-  addNativeSliderRow(
-      g1, QStringLiteral("Cursor size"), {}, 18, 64, 2, curCursorSz, QStringLiteral(" px"), 0,
-      [be](double v) {
-        be->applyGlobalCursor(be->currentCursorTheme(), static_cast<int>(std::lround(v)));
-      });
-  auto* zoomRow = addNativeSliderRow(
-      g1, QStringLiteral("Screen zoom"), {}, 1.0, 4.0, 0.25, 1.0, QStringLiteral("×"), 2,
-      [be](double v) { be->setA11yZoomAsync(v); });
-
-  auto* g2 = makeGroup(root, QStringLiteral("Hearing & Speech"));
-  auto* monoSw = addSwitchRow(g2, QStringLiteral("Mono audio"),
-                              QStringLiteral("Combine left and right audio channels into a single mono stream"),
-                              false, [be](bool on) { be->setMonoAudioAsync(on); },
-                              IconId::Volume);
-  auto* orcaSw = addSwitchRow(g2, QStringLiteral("Screen Reader (Orca)"),
-                              QStringLiteral("Read focused windows and UI controls aloud"),
-                              false, [a11y](bool on) { a11y->setOrca(on); });
-  addActionRow(g2, QStringLiteral("Test speech synthesis"), {},
-               makeActionButton(QStringLiteral("Speak Sample"), ButtonVariant::Utility,
-                                [a11y]() { a11y->speak(QStringLiteral("sample")); },
-                                Tokens::ControlSize::Sm),
-               IconId::Speaker);
-
-  QObject::connect(a11y, &A11yBridge::hyprStatusReady, ctx.pageScope,
-                   [zoomRow](const QVariantMap& st) {
-                     if (st.contains(QStringLiteral("zoom"))) {
-                       const double z = std::clamp(st.value(QStringLiteral("zoom"), 1.0).toDouble(), 1.0, 4.0);
-                       zoomRow->setValue(z);
-                     }
-                   });
-  QObject::connect(audio, &AudioBridge::audioA11yStatusReady, ctx.pageScope,
-                   [monoSw](const QVariantMap& st) {
-                     monoSw->setChecked(st.value(QStringLiteral("monoActive"),
-                                                 st.value(QStringLiteral("mono"), false)).toBool());
-                   });
-  QObject::connect(a11y, &A11yBridge::speechStatusReady, ctx.pageScope,
-                   [orcaSw](const QVariantMap& st) { orcaSw->setChecked(st.value(QStringLiteral("orcaRunning")).toBool()); });
-  a11y->refreshHyprStatus();
-  audio->refreshAudioA11yStatus();
-  a11y->refreshSpeechStatus();
-}
-
-namespace {
-
-constexpr qreal kHealthReportHeight = 240.0;
-constexpr qreal kHealthReportDialogWidth = 500.0;
-
-void buildLerpDesktopSection(FlexItem* root, PageContext& ctx) {
-  auto* rel = ctx.backend->lerpRelease();
-  auto* lerpGroup = makeGroup(root, QStringLiteral("Lerp Desktop"));
-
-  Label* releaseValLbl = nullptr;
-  auto* releaseRow = lerp::kit::ui::ActionRow(QStringLiteral("Installed release"))
-                         .icon(IconId::Layers, ColorRole::TextMuted)
-                         .suffix(lerp::kit::ui::Text(QStringLiteral("—"))
-                                     .fontSize(Tokens::Type::BodySm)
-                                     .color(ColorRole::TextSecondary)
-                                     .align(TextAlign::End)
-                                     .elide(TextElide::Left)
-                                     .ref(releaseValLbl))
-                         .get();
-  lerpGroup->addRow(releaseRow);
-
-  auto lerpUpdAction = makeSpinnerAction(QStringLiteral("Update Now"));
-  auto* lerpUpdRow = addActionRow(lerpGroup, QStringLiteral("Updates"),
-                                  QStringLiteral("Check for and install system releases"),
-                                  lerpUpdAction.container, IconId::Download);
-
-  auto rollbackAction = makeSpinnerAction(QStringLiteral("Roll Back"));
-  auto* rollbackRow = addActionRow(lerpGroup, QStringLiteral("Previous release"),
-                                   QStringLiteral("No previous release available"),
-                                   rollbackAction.container, IconId::History);
-
-  auto doctorPill = lerp::kit::makeBadge(QStringLiteral("Healthy"), ColorRole::SurfaceHigh,
-                                         ColorRole::Success, Tokens::Radius::Pill);
-  doctorPill.root->setPadding(Tokens::Space::Xs, Tokens::Space::Md);
-  doctorPill.label->setFontSize(Tokens::Type::Label);
-  doctorPill.root->setVisibleInLayout(false);
-
-  auto* doctorDetailsBtn = makeActionButton(QStringLiteral("Details…"), ButtonVariant::Utility, {});
-  doctorDetailsBtn->setVisibleInLayout(false);
-
-  auto doctorAction = makeSpinnerAction(QStringLiteral("Run Check"));
-  auto* doctorSuffix = lerp::kit::ui::HStack()
-                           .align(FlexAlign::Center)
-                           .spacing(Tokens::Space::Sm)
-                           .children(lerp::kit::ui::Child(doctorPill.root, 0.0),
-                                     lerp::kit::ui::Child(doctorDetailsBtn, 0.0),
-                                     lerp::kit::ui::Child(doctorAction.container, 0.0))
-                           .get();
-  auto* doctorRow = addActionRow(lerpGroup, QStringLiteral("Health check"),
-                                 QStringLiteral("Verify runtime integrity, portals, and session setup"),
-                                 doctorSuffix, IconId::Shield);
-
-  auto* lerpNotice = lerp::kit::ui::InlineMessage()
-                         .tone(MessageTone::Info)
-                         .dismissible(true)
-                         .also([](InlineMessage* m) {
-                           m->relayout(true);
-                           m->setRevealed(false);
-                         })
-                         .get();
-  root->addChild(lerpNotice, 0.0);
-
-  QPointer<Window> safeWin(ctx.win);
-  QPointer<LerpReleaseManager> safeRel(rel);
-  QPointer<ActionRow> safeReleaseRow(releaseRow);
-  QPointer<Label> safeReleaseVal(releaseValLbl);
-  QPointer<ActionRow> safeLerpUpdRow(lerpUpdRow);
-  QPointer<ActionRow> safeRollbackRow(rollbackRow);
-  QPointer<ActionRow> safeDoctorRow(doctorRow);
-  QPointer<FlexItem> safeDoctorPillRoot(doctorPill.root);
-  QPointer<Label> safeDoctorPillLbl(doctorPill.label);
-  QPointer<Button> safeDoctorDetailsBtn(doctorDetailsBtn);
-  QPointer<FlexItem> safeDoctorSuffix(doctorSuffix);
-  QPointer<InlineMessage> safeLerpNotice(lerpNotice);
-
-  auto showDoctorDetails = [safeWin, safeRel]() {
-    if (!safeWin || !safeRel) return;
-    const auto& maybeRep = safeRel->lastDoctorReport();
-    if (!maybeRep) return;
-    const DoctorReport& rep = *maybeRep;
-
-    ScrollView* scroll = nullptr;
-    auto* frame = lerp::kit::ui::Box()
-                      .bg(ColorRole::Surface, Tokens::Radius::Md)
-                      .fixedHeight(kHealthReportHeight)
-                      .children(lerp::kit::ui::ScrollView()
-                                    .contentPadding(Tokens::Space::Md)
-                                    .contentSpacing(Tokens::Space::Sm)
-                                    .ref(scroll)
-                                    .grow(1.0))
-                      .get();
-    FlexItem* list = scroll->content();
-
-    if (!rep.checks.empty()) {
-      for (const DoctorCheckItem& item : rep.checks) {
-        QString badgeText;
-        ColorRole badgeFg = ColorRole::Success;
-        switch (item.status) {
-          case DoctorCheckStatus::Pass:
-            badgeText = QStringLiteral("PASS");
-            badgeFg = ColorRole::Success;
-            break;
-          case DoctorCheckStatus::Warn:
-            badgeText = QStringLiteral("WARN");
-            badgeFg = ColorRole::Warning;
-            break;
-          case DoctorCheckStatus::Fail:
-            badgeText = QStringLiteral("FAIL");
-            badgeFg = ColorRole::Danger;
-            break;
-        }
-        auto tagBadge = lerp::kit::makeBadge(badgeText, ColorRole::SurfaceHigh, badgeFg,
-                                             Tokens::Radius::Pill);
-        tagBadge.root->setPadding(Tokens::Space::Xxs, Tokens::Space::Sm);
-        tagBadge.label->setFontSize(Tokens::Type::Caption);
-
-        auto* rowBox =
-            lerp::kit::ui::HStack()
-                .align(FlexAlign::Start)
-                .spacing(Tokens::Space::Sm)
-                .children(
-                    lerp::kit::ui::Child(tagBadge.root, 0.0),
-                    lerp::kit::ui::VStack()
-                        .spacing(Tokens::Space::Xxs)
-                        .children(
-                            lerp::kit::ui::Text(item.name)
-                                .font(Tokens::Type::BodySm, QFont::Medium)
-                                .color(ColorRole::Text)
-                                .wrap(true),
-                            lerp::kit::ui::When(!item.detail.isEmpty(), [&]() {
-                              return lerp::kit::ui::Text(item.detail)
-                                  .fontSize(Tokens::Type::Caption)
-                                  .color(ColorRole::TextMuted)
-                                  .wrap(true);
-                            }))
-                        .grow(1.0))
-                .get();
-        list->addChild(rowBox, 0.0);
-      }
-    } else {
-      auto* rawLbl = lerp::kit::ui::Text(
-                         rep.rawOutput.isEmpty() ? rep.summaryLine : rep.rawOutput)
-                         .fontSize(Tokens::Type::BodySm)
-                         .color(ColorRole::TextSecondary)
-                         .wrap(true)
-                         .get();
-      list->addChild(rawLbl, 0.0);
-    }
-
-    const IconId dlgIcon = rep.status == DoctorStatus::Broken
-                               ? IconId::XCircle
-                               : (rep.status == DoctorStatus::Degraded ? IconId::Info
-                                                                       : IconId::CircleCheck);
-    showAlertDialog(safeWin, {
-        .icon = dlgIcon,
-        .heading = QStringLiteral("System Health Report"),
-        .body = rep.summaryLine,
-        .extraChild = frame,
-        .responses = {
-            {QStringLiteral("close"), QStringLiteral("Close"), RowTone::Default, true},
-        },
-        .width = kHealthReportDialogWidth,
-        .onResponse = {},
-    });
-  };
-
-  doctorDetailsBtn->setOnClick(showDoctorDetails);
-
-  auto syncLerpUi = [safeRel, safeReleaseRow, safeReleaseVal, safeLerpUpdRow, safeRollbackRow,
-                     safeDoctorRow, safeDoctorPillRoot, safeDoctorPillLbl, safeDoctorDetailsBtn,
-                     safeDoctorSuffix, lerpUpdAction, rollbackAction, doctorAction]() {
-    if (!safeRel || !safeReleaseRow || !safeReleaseVal || !safeLerpUpdRow || !safeRollbackRow ||
-        !safeDoctorRow) {
-      return;
-    }
-    const LerpReleaseInfo& ri = safeRel->info();
-    const bool mutating = safeRel->isMutating();
-
-    if (ri.hasLedger) {
-      safeReleaseVal->setText(QStringLiteral("%1 · %2").arg(ri.version, ri.channel));
-      safeReleaseRow->setSubtitle(
-          ri.currentTargetLabel.isEmpty()
-              ? QStringLiteral("Prefix: %1").arg(ri.prefix)
-              : QStringLiteral("Active: %1").arg(ri.currentTargetLabel));
-    } else if (ri.hasCurrentLink) {
-      safeReleaseVal->setText(QStringLiteral("Development build"));
-      safeReleaseRow->setSubtitle(
-          ri.currentTargetLabel.isEmpty()
-              ? QStringLiteral("%1/current").arg(ri.prefix)
-              : QStringLiteral("%1/current → %2").arg(ri.prefix, ri.currentTargetLabel));
-    } else {
-      safeReleaseVal->setText(QStringLiteral("Not managed"));
-      safeReleaseRow->setSubtitle(QStringLiteral("No managed system release detected"));
-    }
-
-    lerpUpdAction.setBusy(safeRel->isUpdateRunning(), QStringLiteral("Updating…"),
-                          QStringLiteral("Update Now"));
-    if (safeRel->isUpdateRunning()) {
-      safeLerpUpdRow->setSubtitle(QStringLiteral("Checking for and downloading updates…"));
-    } else {
-      if (lerpUpdAction.button) {
-        lerpUpdAction.button->setEnabled(ri.hasLedger && ri.hasLerpUp() && !mutating);
-      }
-      if (!ri.hasLerpUp()) {
-        safeLerpUpdRow->setSubtitle(QStringLiteral("Release updater not installed"));
-      } else if (!ri.hasLedger) {
-        safeLerpUpdRow->setSubtitle(QStringLiteral("Available only on managed installations"));
-      } else if (const auto& out = safeRel->lastUpdateOutcome()) {
-        safeLerpUpdRow->setSubtitle(out->headline);
-      } else {
-        safeLerpUpdRow->setSubtitle(QStringLiteral("Check for and install system releases"));
-      }
-    }
-
-    rollbackAction.setBusy(safeRel->isRollbackRunning(), QStringLiteral("Rolling back…"),
-                           QStringLiteral("Roll Back"));
-    if (safeRel->isRollbackRunning()) {
-      safeRollbackRow->setEnabled(true);
-      safeRollbackRow->setSubtitle(
-          ri.previousTargetLabel.isEmpty()
-              ? QStringLiteral("Rolling back to previous release…")
-              : QStringLiteral("Rolling back to %1…").arg(ri.previousTargetLabel));
-    } else if (ri.hasLedger && ri.rollbackAvailable) {
-      safeRollbackRow->setEnabled(true);
-      if (rollbackAction.button) rollbackAction.button->setEnabled(ri.hasLerpUp() && !mutating);
-      if (const auto& out = safeRel->lastRollbackOutcome()) {
-        safeRollbackRow->setSubtitle(out->headline);
-      } else if (ri.hasLerpUp()) {
-        safeRollbackRow->setSubtitle(QStringLiteral("Roll back to %1").arg(ri.previousTargetLabel));
-      } else {
-        safeRollbackRow->setSubtitle(
-            QStringLiteral("Roll back to %1 · Release updater not installed")
-                .arg(ri.previousTargetLabel));
-      }
-    } else {
-      safeRollbackRow->setEnabled(false);
-      if (rollbackAction.button) rollbackAction.button->setEnabled(false);
-      if (const auto& out = safeRel->lastRollbackOutcome()) {
-        safeRollbackRow->setSubtitle(out->headline);
-      } else {
-        safeRollbackRow->setSubtitle(QStringLiteral("No previous release available"));
-      }
-    }
-
-    doctorAction.setBusy(safeRel->isDoctorRunning(), QStringLiteral("Checking…"),
-                         QStringLiteral("Run Check"));
-    if (safeRel->isDoctorRunning()) {
-      safeDoctorRow->setSubtitle(QStringLiteral("Checking system health…"));
-      if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(false);
-      if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(false);
-    } else {
-      if (doctorAction.button) doctorAction.button->setEnabled(ri.hasLerpUp());
-      if (!ri.hasLerpUp()) {
-        safeDoctorRow->setSubtitle(QStringLiteral("Release updater not installed"));
-        if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(false);
-        if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(false);
-      } else if (const auto& maybeRep = safeRel->lastDoctorReport()) {
-        const DoctorReport& rep = *maybeRep;
-        QString pillText;
-        ColorRole pillColor = ColorRole::TextMuted;
-        switch (rep.status) {
-          case DoctorStatus::Healthy:
-            pillText = QStringLiteral("Healthy");
-            pillColor = ColorRole::Success;
-            break;
-          case DoctorStatus::Degraded:
-            pillText = QStringLiteral("Degraded");
-            pillColor = ColorRole::Warning;
-            break;
-          case DoctorStatus::Broken:
-            pillText = QStringLiteral("Broken");
-            pillColor = ColorRole::Danger;
-            break;
-          case DoctorStatus::Unknown:
-            pillText = QStringLiteral("Unknown");
-            pillColor = ColorRole::TextMuted;
-            break;
-        }
-        if (safeDoctorPillLbl) {
-          safeDoctorPillLbl->setText(pillText);
-          safeDoctorPillLbl->setColorRole(pillColor);
-        }
-        if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(true);
-        if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(rep.hasIssues());
-
-        if (rep.passCount > 0 || rep.warnCount > 0 || rep.failCount > 0) {
-          QStringList parts;
-          parts << QStringLiteral("%1 passed").arg(rep.passCount);
-          if (rep.warnCount > 0) {
-            parts << QStringLiteral("%1 warning%2")
-                         .arg(rep.warnCount)
-                         .arg(rep.warnCount == 1 ? QString() : QStringLiteral("s"));
-          }
-          if (rep.failCount > 0) {
-            parts << QStringLiteral("%1 failed").arg(rep.failCount);
-          }
-          safeDoctorRow->setSubtitle(parts.join(QStringLiteral(", ")));
-        } else {
-          safeDoctorRow->setSubtitle(rep.summaryLine);
-        }
-      } else {
-        safeDoctorRow->setSubtitle(
-            QStringLiteral("Verify runtime integrity, portals, and session setup"));
-        if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(false);
-        if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(false);
-      }
-    }
-    relayoutAncestors(safeDoctorSuffix);
-  };
-
-  lerpUpdAction.button->setOnClick([safeRel]() {
-    if (safeRel) safeRel->startUpdate();
-  });
-
-  rollbackAction.button->setOnClick([safeWin, safeRel]() {
-    if (!safeWin || !safeRel || safeRel->isMutating()) return;
-    const QString target = safeRel->info().previousTargetLabel;
-    showAlertDialog(safeWin, {
-        .icon = IconId::History,
-        .heading = QStringLiteral("Roll Back System?"),
-        .body = target.isEmpty()
-                    ? QStringLiteral("Switch back to the previous release. Log out or reboot after rollback to apply.")
-                    : QStringLiteral("Switch the active release back to %1. Log out or reboot after rollback to apply.")
-                          .arg(target),
-        .responses = {
-            {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
-            {QStringLiteral("rollback"), QStringLiteral("Roll Back"), RowTone::Destructive, true},
-        },
-        .onResponse = [safeRel](const QString& id) {
-          if (id == QLatin1String("rollback") && safeRel) safeRel->startRollback();
-        },
-    });
-  });
-
-  doctorAction.button->setOnClick([safeRel]() {
-    if (safeRel) safeRel->startDoctor();
-  });
-
-  auto showNotice = [safeLerpNotice, toast = ctx.showToast](bool ok, const QString& title,
-                                                            const QString& msg) {
-    if (safeLerpNotice) {
-      safeLerpNotice->setTone(ok ? MessageTone::Positive : MessageTone::Danger);
-      safeLerpNotice->setTitle(title);
-      safeLerpNotice->setText(msg);
-      safeLerpNotice->setRevealed(true);
-      relayoutAncestors(safeLerpNotice);
-    }
-    if (toast) toast(msg);
-  };
-
-  QObject::connect(rel, &LerpReleaseManager::stateChanged, ctx.pageScope, syncLerpUi);
-  QObject::connect(rel, &LerpReleaseManager::updateFinished, ctx.pageScope,
-                   [showNotice](bool ok, const QString& msg) {
-                     showNotice(ok, ok ? QStringLiteral("System Updated")
-                                       : QStringLiteral("Update Failed"),
-                                msg);
-                   });
-  QObject::connect(rel, &LerpReleaseManager::rollbackFinished, ctx.pageScope,
-                   [showNotice](bool ok, const QString& msg) {
-                     showNotice(ok, ok ? QStringLiteral("Rollback Complete")
-                                       : QStringLiteral("Rollback Failed"),
-                                msg);
-                   });
-
-  rel->refreshInfo();
-}
-
-} // namespace
 
 // System / About Page
 void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
