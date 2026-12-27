@@ -1081,7 +1081,7 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
           .step(2)
           .decimals(0)
           .unitSuffix(QStringLiteral(" px"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDoubleDebounced(dock.iconSize, ctx.pageScope))
           .get());
   g1->addRow(
@@ -1095,7 +1095,7 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
           .step(0.1)
           .decimals(1)
           .unitSuffix(QStringLiteral("×"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDebounced(dock.magnification, ctx.pageScope))
           .get());
 
@@ -1126,7 +1126,7 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
           .step(2)
           .decimals(0)
           .unitSuffix(QStringLiteral(" px"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDoubleDebounced(dock.cornerRadius, ctx.pageScope))
           .get());
 
@@ -1171,29 +1171,217 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
 
 void buildDockAppsPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
-  auto& pinned = be->settings().dock().pinnedFolders;
-  const QStringList folders = pinned.get();
-  if (folders.isEmpty()) {
-    makeStatusCard(root, IconId::Folder, QStringLiteral("No pinned folders"),
-                   QStringLiteral("Drag folders onto the Dock to pin them for quick access."));
-  } else {
-    auto* g1 = makeGroup(root, QStringLiteral("Pinned Folders"));
-    for (const QString& f : folders) {
-      addActionRow(g1, QFileInfo(f).fileName(), f,
-                   makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility, [&pinned, f, rebuild = ctx.rebuildPage]() {
-                     QStringList cur = pinned.get();
-                     cur.removeAll(f);
-                     pinned.set(cur);
-                     if (rebuild) rebuild();
-                   }, Tokens::ControlSize::Sm),
-                   IconId::Folder);
+  auto& pinnedFolders = be->settings().dock().pinnedFolders;
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  const auto installed = be->installedApps();
+  auto appCatalog = std::make_shared<std::vector<InstalledAppInfo>>(installed);
+  auto appNameById = std::make_shared<QHash<QString, QString>>();
+  for (const auto& app : installed) {
+    const QString lowId = app.desktopId.toLower();
+    appNameById->insert(lowId, app.name);
+    const QString stem = stripDesktopSuffix(lowId);
+    if (stem != lowId) {
+      appNameById->insert(stem, app.name);
     }
   }
 
+  auto resolveAppName = [appNameById](const QString& rawId) {
+    const QString low = rawId.trimmed().toLower();
+    if (auto it = appNameById->constFind(low); it != appNameById->constEnd()) return it.value();
+    const QString stemLow = stripDesktopSuffix(low);
+    if (stemLow != low) {
+      if (auto it = appNameById->constFind(stemLow); it != appNameById->constEnd()) return it.value();
+    }
+    const QString fallback = stripDesktopSuffix(rawId);
+    return fallback.isEmpty() ? rawId : fallback;
+  };
+
+  auto rebuildApps = std::make_shared<std::function<void()>>();
+
+  auto openPinAppModal = [safeWin, safeBe, safeScope, appCatalog, rebuildApps, toast = ctx.showToast]() {
+    auto* winPtr = safeWin.data();
+    auto* rawBe = safeBe.data();
+    if (!winPtr || !rawBe) return;
+    const QStringList currentPinned = rawBe->pinnedDockApps();
+
+    QVector<SearchablePickerItem> items;
+    items.reserve(static_cast<qsizetype>(appCatalog->size()));
+    for (const auto& app : *appCatalog) {
+      const QString stem = stripDesktopSuffix(app.desktopId);
+      const bool pinned = currentPinned.contains(app.desktopId, Qt::CaseInsensitive) ||
+                          currentPinned.contains(stem, Qt::CaseInsensitive);
+      items.push_back({
+          .id = app.desktopId,
+          .title = app.name,
+          .subtitle = app.comment.isEmpty() ? app.desktopId : app.comment,
+          .searchText = app.desktopId,
+          .active = pinned,
+      });
+    }
+
+    showSearchablePickerModal(winPtr, {
+        .title = QStringLiteral("Pin Application"),
+        .placeholder = QStringLiteral("Search installed applications…"),
+        .emptyText = QStringLiteral("No matching applications"),
+        .activeTag = QStringLiteral("Pinned"),
+        .items = std::move(items),
+        .onPick = [safeBe, safeScope, rebuildApps, toast](const SearchablePickerItem& picked) {
+          auto* b = safeBe.data();
+          if (!b) return;
+          QStringList cur = b->pinnedDockApps();
+          const QString stem = stripDesktopSuffix(picked.id);
+          if (cur.contains(picked.id, Qt::CaseInsensitive) ||
+              cur.contains(stem, Qt::CaseInsensitive)) {
+            if (toast) toast(QStringLiteral("%1 is already pinned").arg(picked.title));
+            return;
+          }
+          cur.append(picked.id);
+          if (!b->setPinnedDockApps(cur)) {
+            if (toast) toast(QStringLiteral("Failed to pin %1 to the Dock").arg(picked.title));
+            return;
+          }
+          if (safeScope) QTimer::singleShot(0, safeScope, [rebuildApps]() { (*rebuildApps)(); });
+        },
+    });
+  };
+
+  auto* pinAppBtn = makeActionButton(QStringLiteral("+ Pin Application…"), ButtonVariant::Utility,
+                                     openPinAppModal, Tokens::ControlSize::Sm);
+  auto* appsGroup = makeGroup(root, QStringLiteral("Pinned Applications"), pinAppBtn);
+  QPointer<PreferencesGroup> safeAppsGroup(appsGroup);
+
+  std::weak_ptr<std::function<void()>> weakRebuildApps = rebuildApps;
+  *rebuildApps = [safeAppsGroup, safeBe, safeScope, resolveAppName, weakRebuildApps, toast = ctx.showToast]() {
+    if (!safeAppsGroup || !safeBe) return;
+    safeAppsGroup->clearRows();
+    const QStringList apps = safeBe->pinnedDockApps();
+    if (apps.isEmpty()) {
+      addEmptyStatusRow(safeAppsGroup, IconId::Dock, QStringLiteral("No Pinned Applications"),
+                        QStringLiteral("Pin applications to keep them permanently available in the Dock."));
+      relayoutAncestors(safeAppsGroup);
+      return;
+    }
+    const int count = static_cast<int>(apps.size());
+    for (int i = 0; i < count; ++i) {
+      const QString appId = apps[i];
+      const QString displayName = resolveAppName(appId);
+      const QString sub = (displayName.compare(appId, Qt::CaseInsensitive) == 0) ? QString() : appId;
+
+      auto* suffix = makeReorderSuffix(
+          i, count,
+          [safeBe, safeScope, i, weakRebuildApps, toast](int delta) {
+            auto* b = safeBe.data();
+            if (!b) return;
+            QStringList cur = b->pinnedDockApps();
+            const int target = i + delta;
+            if (i < 0 || i >= cur.size() || target < 0 || target >= cur.size()) return;
+            cur.swapItemsAt(i, target);
+            if (!b->setPinnedDockApps(cur)) {
+              if (toast) toast(QStringLiteral("Failed to reorder pinned Dock apps"));
+              return;
+            }
+            if (safeScope) {
+              QTimer::singleShot(0, safeScope, [weakRebuildApps]() {
+                if (auto fn = weakRebuildApps.lock(); fn && *fn) (*fn)();
+              });
+            }
+          },
+          [safeBe, safeScope, i, displayName, weakRebuildApps, toast]() {
+            auto* b = safeBe.data();
+            if (!b) return;
+            QStringList cur = b->pinnedDockApps();
+            if (i < 0 || i >= cur.size()) return;
+            cur.removeAt(i);
+            if (!b->setPinnedDockApps(cur)) {
+              if (toast) toast(QStringLiteral("Failed to unpin %1 from the Dock").arg(displayName));
+              return;
+            }
+            if (safeScope) {
+              QTimer::singleShot(0, safeScope, [weakRebuildApps]() {
+                if (auto fn = weakRebuildApps.lock(); fn && *fn) (*fn)();
+              });
+            }
+          },
+          /*canRemove=*/true);
+      addActionRow(safeAppsGroup, displayName, sub, suffix, IconId::Dock);
+    }
+    relayoutAncestors(safeAppsGroup);
+  };
+  (*rebuildApps)();
+
+  auto* addFolderBtn = makeActionButton(
+      QStringLiteral("+ Add Folder…"), ButtonVariant::Utility,
+      [safeWin, safeBe, toast = ctx.showToast]() {
+        if (!safeWin || !safeBe) return;
+        FileChooserSpec spec;
+        spec.mode = FileChooserMode::OpenFolder;
+        spec.title = QStringLiteral("Pin Folder to Dock");
+        spec.acceptLabel = QStringLiteral("Pin Folder");
+        spec.currentFolder = QDir::homePath();
+        spec.onAccept = [safeBe, toast](const QStringList& paths) {
+          auto* rawBe = safeBe.data();
+          if (!rawBe || paths.isEmpty()) return;
+          const QString folder = QDir::cleanPath(paths.first().trimmed());
+          if (folder.isEmpty()) return;
+          auto& pf = rawBe->settings().dock().pinnedFolders;
+          QStringList cur = pf.get();
+          if (cur.contains(folder)) {
+            if (toast) toast(QStringLiteral("Folder is already pinned"));
+            return;
+          }
+          cur.append(folder);
+          pf.set(cur);
+        };
+        showFileChooser(safeWin, spec);
+      },
+      Tokens::ControlSize::Sm);
+  auto* foldersGroup = makeGroup(root, QStringLiteral("Pinned Folders"), addFolderBtn);
+  QPointer<PreferencesGroup> safeFoldersGroup(foldersGroup);
+
+  auto rebuildFolders = std::make_shared<std::function<void()>>();
+  *rebuildFolders = [safeFoldersGroup, safeBe]() {
+    auto* grp = safeFoldersGroup.data();
+    auto* rawBe = safeBe.data();
+    if (!grp || !rawBe) return;
+    grp->clearRows();
+    const QStringList folders = rawBe->settings().dock().pinnedFolders.get();
+    if (folders.isEmpty()) {
+      addEmptyStatusRow(grp, IconId::Folder, QStringLiteral("No Pinned Folders"),
+                        QStringLiteral("Add folders to pin them on the Dock for quick access."));
+      relayoutAncestors(grp);
+      return;
+    }
+    for (const QString& f : folders) {
+      const QString base = QFileInfo(f).fileName();
+      addActionRow(
+          grp, base.isEmpty() ? f : base, f,
+          makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility,
+                           [safeBe, f]() {
+                             auto* b = safeBe.data();
+                             if (!b) return;
+                             auto& pf = b->settings().dock().pinnedFolders;
+                             QStringList cur = pf.get();
+                             cur.removeAll(f);
+                             pf.set(cur);
+                           },
+                           Tokens::ControlSize::Sm),
+          IconId::Folder);
+    }
+    relayoutAncestors(grp);
+  };
+  pinnedFolders.observe(ctx.pageScope, [safeScope, rebuildFolders](const QStringList&) {
+    if (safeScope) QTimer::singleShot(0, safeScope, [rebuildFolders]() { (*rebuildFolders)(); });
+  }, false);
+  (*rebuildFolders)();
+
   auto* resetGroup = makeGroup(root);
   addButtonRow(resetGroup, QStringLiteral("Reset Dock Items"), RowTone::Destructive,
-               [win = ctx.win, be, rebuild = ctx.rebuildPage]() {
-                 showAlertDialog(win, {
+               [safeWin, safeBe, rebuild = ctx.rebuildPage]() {
+                 if (!safeWin || !safeBe) return;
+                 showAlertDialog(safeWin, {
                      .icon = IconId::Reset,
                      .heading = QStringLiteral("Reset Dock Settings?"),
                      .body = QStringLiteral("Restore the default Dock layout, pinned folders, and visual preferences."),
@@ -1201,9 +1389,9 @@ void buildDockAppsPage(FlexItem* root, PageContext& ctx) {
                          {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
                          {QStringLiteral("reset"), QStringLiteral("Reset Dock"), RowTone::Destructive, true},
                      },
-                     .onResponse = [be, rebuild](const QString& id) {
-                       if (id == QLatin1String("reset")) {
-                         be->reset(QStringLiteral("dock"));
+                     .onResponse = [safeBe, rebuild](const QString& id) {
+                       if (id == QLatin1String("reset") && safeBe) {
+                         safeBe->reset(QStringLiteral("dock"));
                          if (rebuild) rebuild();
                        }
                      },
@@ -1229,7 +1417,7 @@ void buildMenuBarPage(FlexItem* root, PageContext& ctx) {
           .step(2)
           .decimals(0)
           .unitSuffix(QStringLiteral(" px"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDoubleDebounced(bar.barHeight, ctx.pageScope))
           .get());
   g1->addRow(
@@ -1241,12 +1429,26 @@ void buildMenuBarPage(FlexItem* root, PageContext& ctx) {
           .bindChecked(SettingsCore::bind(bar.showDate, ctx.pageScope))
           .get());
   g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show weekday"))
+          .bindChecked(SettingsCore::bind(bar.showWeekDay, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show week numbers"))
+          .bindChecked(SettingsCore::bind(bar.showWeekNumbers, ctx.pageScope))
+          .get());
+  g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Show seconds"))
           .bindChecked(SettingsCore::bind(bar.showSeconds, ctx.pageScope))
           .get());
   g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Show system tray"))
           .bindChecked(SettingsCore::bind(bar.showTray, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Show Accessibility menu"))
+          .subtitle(QStringLiteral("Display quick accessibility toggles in the top menu bar"))
+          .icon(IconId::Accessibility, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(bar.showA11yMenu, ctx.pageScope))
           .get());
   addNavRow(g1, QStringLiteral("Control Centre"),
             QStringLiteral("Customize quick-toggle tiles and sliders"), {},
