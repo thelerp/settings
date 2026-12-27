@@ -2,29 +2,28 @@
 #include "LerpReleaseManager.hpp"
 #include "lerp/kit/LerpKit.hpp"
 
-#include "A11yBridge.h"
-#include "AccountsBridge.h"
-#include "AudioBridge.h"
-#include "BluetoothBridge.h"
-#include "Brightness.h"
-#include "Defaults.h"
-#include "FirewallBridge.h"
-#include "HyprlandRequest.h"
-#include "NetworkBridge.h"
-#include "PluginScanner.h"
-#include "PowerBridge.h"
-#include "PrintersBridge.h"
-#include "SecurityBridge.h"
-#include "SettingsClient.h"
-#include "SystemInfo.h"
-#include "SystemdBridge.h"
-#include "UpdatesBridge.h"
+#include <lerp/core/A11yBridge.h>
+#include <lerp/core/AccountsBridge.h>
+#include <lerp/core/AudioBridge.h>
+#include <lerp/core/BluetoothBridge.h>
+#include <lerp/core/Brightness.h>
+#include <lerp/core/Defaults.h>
+#include <lerp/core/FirewallBridge.h>
+#include <lerp/core/GSettingsBridge.h>
+#include <lerp/core/HyprlandRequest.h>
+#include <lerp/core/NetworkBridge.h>
+#include <lerp/core/PluginScanner.h>
+#include <lerp/core/PowerBridge.h>
+#include <lerp/core/PrintersBridge.h>
+#include <lerp/core/SecurityBridge.h>
+#include <lerp/core/SettingsClient.h>
+#include <lerp/core/ShortcutsBridge.h>
+#include <lerp/core/SystemInfo.h>
+#include <lerp/core/SystemdBridge.h>
+#include <lerp/core/UpdatesBridge.h>
 
 #include <QColor>
-#include <QDBusConnection>
-#include <QDBusConnectionInterface>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -93,17 +92,22 @@ SettingsBackend::~SettingsBackend() {
   if (m_printers) m_printers->cancelPending();
   if (m_a11y) m_a11y->cancelPending();
   if (m_systemd) m_systemd->cancelPending();
+  if (m_shortcuts) m_shortcuts->cancelPending();
   if (m_plugins) m_plugins->unwatch();
+  cancelFingerprintEnroll();
 }
 
 bool SettingsBackend::daemonBacked() const {
   return m_client && m_client->daemonAvailable();
 }
 
-QString SettingsBackend::configDirectory() const {
+QString SettingsBackend::xdgConfigHome() {
   const QString env = qEnvironmentVariable("XDG_CONFIG_HOME").trimmed();
-  const QString base = env.isEmpty() ? (QDir::homePath() + QStringLiteral("/.config")) : env;
-  return base + QStringLiteral("/lerp");
+  return env.isEmpty() ? (QDir::homePath() + QStringLiteral("/.config")) : env;
+}
+
+QString SettingsBackend::configDirectory() const {
+  return xdgConfigHome() + QStringLiteral("/lerp");
 }
 
 int SettingsBackend::schemaVersion() const {
@@ -454,7 +458,7 @@ void SettingsBackend::handleHyprReply(int id, const QString& reply, bool ok) {
       m.vrr = vv.isBool() ? (vv.toBool() ? 1 : 0) : vv.toInt(-1);
     }
     const QString fmt = o.value(QStringLiteral("currentFormat")).toString();
-    if (fmt.contains(QStringLiteral("2101010")) || fmt.contains(QStringLiteral("10")))
+    if (fmt.contains(QStringLiteral("2101010")) || fmt.contains(QStringLiteral("101010")))
       m.bitdepth = 10;
     else if (!fmt.isEmpty())
       m.bitdepth = 8;
@@ -536,6 +540,16 @@ PluginScanner* SettingsBackend::pluginScanner() {
   return m_plugins;
 }
 
+ShortcutsBridge* SettingsBackend::shortcuts() {
+  if (!m_shortcuts) m_shortcuts = new ShortcutsBridge(this);
+  return m_shortcuts;
+}
+
+GSettingsBridge* SettingsBackend::gsettings() {
+  if (!m_gsettings) m_gsettings = new GSettingsBridge(this);
+  return m_gsettings;
+}
+
 // Hyprland IPC
 QString SettingsBackend::hyprSocketPath() const {
   if (!m_cachedHyprSocket.isEmpty()) return m_cachedHyprSocket;
@@ -560,62 +574,95 @@ QString SettingsBackend::hyprSocketPath() const {
 }
 
 void SettingsBackend::applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform) {
+  applyMonitorConfig(m, width, height, refreshHz, scale, transform,
+                     m.x, m.y, m.vrr, m.bitdepth, m.disabled, m.mirror);
+}
+
+void SettingsBackend::applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform,
+                                         int x, int y, int vrr, int bitdepth, bool disabled, const QString& mirror) {
   if (m.name.isEmpty()) return;
 
-  const double effScale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
-  const int effTransform = std::clamp(transform, 0, 7);
-  const QString modeStr = QStringLiteral("%1x%2@%3")
-                              .arg(width)
-                              .arg(height)
-                              .arg(refreshHz, 0, 'f', 2);
-  const QString posStr = QStringLiteral("%1x%2").arg(m.x).arg(m.y);
+  std::vector<MonitorInfo> updated = m_monitors;
+  bool found = false;
+  for (auto& mon : updated) {
+    if (mon.name == m.name) {
+      mon.width = width;
+      mon.height = height;
+      mon.refreshRate = refreshHz;
+      mon.scale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
+      mon.transform = std::clamp(transform, 0, 7);
+      mon.x = x;
+      mon.y = y;
+      mon.vrr = vrr;
+      mon.bitdepth = bitdepth;
+      mon.disabled = disabled;
+      mon.mirror = mirror.trimmed();
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    MonitorInfo copy = m;
+    copy.width = width;
+    copy.height = height;
+    copy.refreshRate = refreshHz;
+    copy.scale = (std::isfinite(scale) && scale > 0.0) ? scale : 1.0;
+    copy.transform = std::clamp(transform, 0, 7);
+    copy.x = x;
+    copy.y = y;
+    copy.vrr = vrr;
+    copy.bitdepth = bitdepth;
+    copy.disabled = disabled;
+    copy.mirror = mirror.trimmed();
+    updated.push_back(std::move(copy));
+  }
+  applyMonitorArrangement(updated);
+}
+
+void SettingsBackend::applyMonitorArrangement(const std::vector<MonitorInfo>& monitors) {
+  if (monitors.empty()) return;
 
   // Talk directly to hyprlerp OutputPreviewManager (j/previewoutputs -> j/confirmoutputs).
   // hyprlerp owns the 15s rollback timer and persists displays.json directly on confirm.
   // Match OutputPreviewManager's duplicate-description fallback (use connector name if identical).
   QHash<QString, int> descCounts;
-  for (const auto& mon : m_monitors) {
+  for (const auto& mon : monitors) {
     const QString d = mon.description.trimmed();
     if (!d.isEmpty()) descCounts[d] += 1;
   }
+
   QStringList rules;
-  for (const auto& mon : m_monitors) {
-    const bool isTarget = (mon.name == m.name);
+  rules.reserve(static_cast<qsizetype>(monitors.size()));
+  for (const auto& mon : monitors) {
+    if (mon.name.isEmpty()) continue;
     const QString d = mon.description.trimmed();
     const QString sel =
         (!d.isEmpty() && descCounts.value(d) == 1) ? (QStringLiteral("desc:") + d) : mon.name;
-    if (!isTarget && mon.disabled) {
+    if (mon.disabled) {
       rules.append(QStringLiteral("%1, disable").arg(sel));
       continue;
     }
-    const QString mStr = isTarget
-        ? modeStr
-        : QStringLiteral("%1x%2@%3").arg(mon.width).arg(mon.height).arg(mon.refreshRate, 0, 'f', 2);
-    const QString pStr = isTarget ? posStr : QStringLiteral("%1x%2").arg(mon.x).arg(mon.y);
-    const double sc = isTarget ? effScale : mon.scale;
-    const int tr = isTarget ? effTransform : mon.transform;
+    const double effScale = (std::isfinite(mon.scale) && mon.scale > 0.0) ? mon.scale : 1.0;
+    const int effTransform = std::clamp(mon.transform, 0, 7);
+    const QString mStr = QStringLiteral("%1x%2@%3")
+                             .arg(mon.width)
+                             .arg(mon.height)
+                             .arg(mon.refreshRate, 0, 'f', 2);
+    const QString pStr = QStringLiteral("%1x%2").arg(mon.x).arg(mon.y);
     QString rule = QStringLiteral("%1, %2, %3, %4")
-                       .arg(sel, mStr, pStr, QString::number(sc, 'g', 7));
-    if (tr > 0 && tr <= 7)
-      rule += QStringLiteral(", transform, %1").arg(tr);
+                       .arg(sel, mStr, pStr, QString::number(effScale, 'g', 7));
+    if (effTransform > 0 && effTransform <= 7)
+      rule += QStringLiteral(", transform, %1").arg(effTransform);
     if (mon.vrr >= 0 && mon.vrr <= 3)
       rule += QStringLiteral(", vrr, %1").arg(mon.vrr);
     if (mon.bitdepth == 8 || mon.bitdepth == 10)
       rule += QStringLiteral(", bitdepth, %1").arg(mon.bitdepth);
-    if (!mon.mirror.isEmpty())
-      rule += QStringLiteral(", mirror, %1").arg(mon.mirror);
+    const QString mir = mon.mirror.trimmed();
+    if (!mir.isEmpty() && mir != QLatin1String("none"))
+      rule += QStringLiteral(", mirror, %1").arg(mir);
     rules.append(rule);
   }
-  if (rules.isEmpty()) {
-    const QString sel = !m.description.trimmed().isEmpty()
-                            ? (QStringLiteral("desc:") + m.description.trimmed())
-                            : m.name;
-    QString rule = QStringLiteral("%1, %2, %3, %4")
-                       .arg(sel, modeStr, posStr, QString::number(effScale, 'g', 7));
-    if (effTransform > 0 && effTransform <= 7)
-      rule += QStringLiteral(", transform, %1").arg(effTransform);
-    rules.append(rule);
-  }
+  if (rules.isEmpty()) return;
 
   const QString sock = hyprSocketPath();
   if (sock.isEmpty()) {

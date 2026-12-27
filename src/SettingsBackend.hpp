@@ -5,15 +5,21 @@
 #include <lerp/core/SystemTypes.hpp>
 #include <lerp/core/TypedSettings.h>
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QImage>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QVariantList>
 #include <QVariantMap>
 
 #include <functional>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 class QTimer;
@@ -28,15 +34,19 @@ class AudioBridge;
 class BluetoothBridge;
 class Brightness;
 class FirewallBridge;
+class GSettingsBridge;
 class HyprlandRequest;
 class NetworkBridge;
 class PluginScanner;
 class PowerBridge;
 class PrintersBridge;
 class SecurityBridge;
+class ShortcutsBridge;
 class SystemdBridge;
 class SystemInfo;
 class UpdatesBridge;
+
+class QProcess;
 
 namespace lerp::settings {
 
@@ -83,6 +93,35 @@ struct WallpaperItem {
   QString name;
 };
 
+struct InstalledAppInfo {
+  QString desktopId;
+  QString name;
+  QString comment;
+  QString icon;
+  QString exec;
+  QStringList categories;
+  QStringList mimeTypes;
+  QString desktopPath;
+};
+
+struct AutostartEntry {
+  QString filePath;
+  QString desktopId;
+  QString name;
+  QString comment;
+  QString exec;
+  bool enabled = true;
+};
+
+struct ColorDeviceInfo {
+  QString id;
+  QString model;
+  QString kind;
+  bool enabled = true;
+  QString activeProfile;
+  QStringList profiles;
+};
+
 class SettingsBackend final : public QObject {
   Q_OBJECT
 public:
@@ -90,6 +129,7 @@ public:
   ~SettingsBackend() override;
 
   bool daemonBacked() const;
+  static QString xdgConfigHome();
   QString configDirectory() const;
   int schemaVersion() const;
   QVariantList storeDiagnostics() const;
@@ -127,6 +167,8 @@ public:
   UpdatesBridge* updates();
   PluginScanner* pluginScanner();
   LerpReleaseManager* lerpRelease();
+  ShortcutsBridge* shortcuts();
+  GSettingsBridge* gsettings();
 
   // lerp-shell IPC helpers
   static QString shellSocketPath();
@@ -136,6 +178,9 @@ public:
   // Hyprland IPC helpers
   QString hyprSocketPath() const;
   void applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform);
+  void applyMonitorConfig(const MonitorInfo& m, int width, int height, double refreshHz, double scale, int transform,
+                          int x, int y, int vrr, int bitdepth, bool disabled, const QString& mirror);
+  void applyMonitorArrangement(const std::vector<MonitorInfo>& monitors);
   void refreshMonitors();
   const std::vector<MonitorInfo>& monitors() const noexcept { return m_monitors; }
 
@@ -155,43 +200,9 @@ public:
   void setDefaultAudioNodeAsync(const QString& nodeName, bool isSource);
   void setSinkBalanceAsync(double balance);
   void setMonoAudioAsync(bool enabled);
-
-  // Accessibility off-thread throttled helpers (avoid GUI-thread GSettings/Hypr IPC stalls)
-  void setA11yZoomAsync(double zoom);
-
-  // Global desktop appearance (Fonts: sans/serif/mono, Icon Pack, Cursor Theme & Size)
-  QStringList installedFonts(bool monoOnly = false) const;
-  QStringList installedIconThemes() const;
-  QStringList installedCursorThemes() const;
-  QString currentSansFont();
-  QString currentSerifFont();
-  QString currentMonoFont();
-  QString currentIconTheme();
-  QString currentCursorTheme();
-  int currentCursorSize();
-  void applyGlobalFonts(const QString& sans, const QString& serif, const QString& mono);
-  void applyGlobalIconTheme(const QString& theme);
-  void applyGlobalCursor(const QString& theme, int size);
-
-  // Wallpaper discovery & sandboxed thumbnail decoding via lerp-thumb-worker
-  void scanWallpapersAsync();
-  const std::vector<WallpaperItem>& wallpapers() const noexcept { return m_wallpapers; }
-  bool tryGetWallpaperThumb(const QString& path, QImage& out, int maxDim = 480) const;
-  void requestWallpaperThumb(const QString& path, int maxDim = 480, bool priority = false);
-  void cancelPendingThumbs();
-  void applyWallpaper(const QString& path);
-  void setWallpaperAppearance(const QString& mode);
-  void queryActiveDesktopWallpaperAsync();
-
-  // External DDC/CI monitor brightness fallback when /sys/class/backlight is absent
-  bool ddcAvailable() const;
-  int ddcPercent() const noexcept { return m_ddcPercent; }
-  void refreshDdcBrightness();
-  void setDdcBrightness(int pct);
-
-  // Utility helpers
-  static QString currentUserName();
-  static void openTerminalCommand(const QString& cmd);
+  void setAppStreamVolumeAsync(quint32 index, bool isInput, int pct);
+  void setAppStreamMutedAsync(quint32 index, bool isInput, bool muted);
+  void playTestSound(const QString& channel = QStringLiteral("both"));
 
 signals:
   void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
@@ -204,6 +215,27 @@ signals:
   void toastMessage(const QString& msg);
 
 private:
+  template <typename WorkFn, typename UiFn>
+  void runAsync(WorkFn&& work, UiFn&& onUi) {
+    auto disp = m_disp;
+    QThreadPool::globalInstance()->start(
+        [disp, work = std::forward<WorkFn>(work), onUi = std::forward<UiFn>(onUi)]() mutable {
+          if constexpr (std::is_void_v<std::invoke_result_t<WorkFn>>) {
+            work();
+            lerp::kit::UiDispatcher<SettingsBackend>::post(
+                disp, [disp, onUi = std::move(onUi)]() mutable {
+                  if (auto* self = disp->owner.data()) onUi(self);
+                });
+          } else {
+            auto result = work();
+            lerp::kit::UiDispatcher<SettingsBackend>::post(
+                disp, [disp, result = std::move(result), onUi = std::move(onUi)]() mutable {
+                  if (auto* self = disp->owner.data()) onUi(self, std::move(result));
+                });
+          }
+        });
+  }
+
   void handleHyprReply(int id, const QString& reply, bool ok);
   void pumpWallpaperApply();
   void pumpDdcWrite();
@@ -234,6 +266,13 @@ private:
   UpdatesBridge* m_updates = nullptr;
   PluginScanner* m_plugins = nullptr;
   LerpReleaseManager* m_lerpRelease = nullptr;
+  ShortcutsBridge* m_shortcuts = nullptr;
+  GSettingsBridge* m_gsettings = nullptr;
+  QPointer<QProcess> m_fprintProc;
+
+  mutable std::vector<InstalledAppInfo> m_cachedApps;
+  mutable bool m_appsScanned = false;
+  mutable QElapsedTimer m_appsCacheTimer;
 
   mutable QString m_cachedHyprSocket;
   int m_monReqId = -1;
@@ -247,6 +286,8 @@ private:
   int m_pendingOutVol = -1;
   QTimer* m_inVolTimer = nullptr;
   int m_pendingInVol = -1;
+  QTimer* m_appStreamVolTimer = nullptr;
+  QHash<quint64, double> m_pendingAppStreamVols;
   QTimer* m_balanceTimer = nullptr;
   double m_pendingBalance = 0.0;
   QTimer* m_zoomTimer = nullptr;
