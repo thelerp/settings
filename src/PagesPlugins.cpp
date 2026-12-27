@@ -80,7 +80,7 @@ QString inferRuntime(const QVariantMap& row, const QVariantMap& manifest, bool b
                          .trimmed()
                          .toLower();
   if (rt == QLatin1String("builtin") || rt == QLatin1String("native") ||
-      rt == QLatin1String("legacy-qml") || rt == QLatin1String("invalid")) {
+      rt == QLatin1String("invalid")) {
     return rt;
   }
   if (!err.isEmpty()) return QStringLiteral("invalid");
@@ -92,9 +92,8 @@ QString inferRuntime(const QVariantMap& row, const QVariantMap& manifest, bool b
   for (const QVariant& v : manifest.value(QStringLiteral("entryPoints")).toMap()) {
     const QString ep = v.toString().trimmed().toLower();
     if (ep.endsWith(QLatin1String(".so"))) return QStringLiteral("native");
-    if (ep.endsWith(QLatin1String(".qml"))) return QStringLiteral("legacy-qml");
   }
-  return {};
+  return QStringLiteral("invalid");
 }
 
 PluginEntry parsePluginRow(const QVariantMap& row, bool online,
@@ -306,9 +305,6 @@ std::tuple<QString, ColorRole, ColorRole> pluginStatusBadge(const PluginEntry& e
   }
   if (e.runtime == QLatin1String("native")) {
     return {QStringLiteral("Native"), ColorRole::SurfaceHigh, ColorRole::TextSecondary};
-  }
-  if (e.runtime == QLatin1String("legacy-qml")) {
-    return {QStringLiteral("Legacy QML"), ColorRole::SurfaceHigh, ColorRole::Warning};
   }
   return {QStringLiteral("User"), ColorRole::SurfaceHigh, ColorRole::TextMuted};
 }
