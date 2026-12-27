@@ -42,6 +42,8 @@ lerpkit_add_app(settings
   AUTOMOC_CORE
   APP_SOURCE src/SettingsApp.cpp
   CORE_SOURCES
+    src/LerpReleaseManager.hpp
+    src/LerpReleaseManager.cpp
     src/SettingsBackend.hpp
     src/SettingsBackend.cpp
     src/SettingsSystemActions.cpp
@@ -66,3 +68,18 @@ lerpkit_add_app(settings
     "${_rpath_bridges}"
   DESKTOP_FILES desktop/org.lerp.Settings.desktop
 )
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_lerp_release_manager
+    tests/TestLerpReleaseManager.cpp
+    src/LerpReleaseManager.hpp
+    src/LerpReleaseManager.cpp
+  )
+  target_compile_features(test_lerp_release_manager PRIVATE cxx_std_23)
+  set_target_properties(test_lerp_release_manager PROPERTIES AUTOMOC ON)
+  target_include_directories(test_lerp_release_manager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_lerp_release_manager PRIVATE Qt6::Core)
+  lerp_apply_hardening(test_lerp_release_manager)
+  add_test(NAME test_lerp_release_manager COMMAND test_lerp_release_manager)
+endif()

@@ -40,6 +40,8 @@ class UpdatesBridge;
 
 namespace lerp::settings {
 
+class LerpReleaseManager;
+
 enum class ShellIpcStatus {
   Ok,
   Rejected,
@@ -124,6 +126,7 @@ public:
   SystemdBridge* systemd();
   UpdatesBridge* updates();
   PluginScanner* pluginScanner();
+  LerpReleaseManager* lerpRelease();
 
   // lerp-shell IPC helpers
   static QString shellSocketPath();
@@ -230,6 +233,7 @@ private:
   SystemdBridge* m_systemd = nullptr;
   UpdatesBridge* m_updates = nullptr;
   PluginScanner* m_plugins = nullptr;
+  LerpReleaseManager* m_lerpRelease = nullptr;
 
   mutable QString m_cachedHyprSocket;
   int m_monReqId = -1;

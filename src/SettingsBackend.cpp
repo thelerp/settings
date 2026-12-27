@@ -1,4 +1,5 @@
 #include "SettingsBackend.hpp"
+#include "LerpReleaseManager.hpp"
 #include "lerp/kit/LerpKit.hpp"
 
 #include "A11yBridge.h"
@@ -523,6 +524,11 @@ SystemdBridge* SettingsBackend::systemd() {
 UpdatesBridge* SettingsBackend::updates() {
   if (!m_updates) m_updates = new UpdatesBridge(this);
   return m_updates;
+}
+
+LerpReleaseManager* SettingsBackend::lerpRelease() {
+  if (!m_lerpRelease) m_lerpRelease = new LerpReleaseManager(this);
+  return m_lerpRelease;
 }
 
 PluginScanner* SettingsBackend::pluginScanner() {
