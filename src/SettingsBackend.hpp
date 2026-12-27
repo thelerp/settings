@@ -254,6 +254,60 @@ public:
   void cancelFingerprintEnroll();
 
   // Printers
+  void discoverPrintersAsync(std::function<void(const QVariantList& devices)> cb);
+  void addPrinterAsync(const QString& name, const QString& uri, const QString& driver,
+                       std::function<void(bool ok, const QString& err)> cb);
+  void printTestPageAsync(const QString& queueName,
+                          std::function<void(bool ok, const QString& err)> cb);
+
+  // Color Management
+  void refreshColorDevicesAsync(std::function<void(const std::vector<ColorDeviceInfo>& devices)> cb);
+  void setColorDeviceEnabledAsync(const QString& deviceId, bool enabled,
+                                  std::function<void(bool ok)> cb);
+
+  // System About & Wallpaper Extras
+  QString systemHardwareModel() const;
+  QString systemFirmwareVersion() const;
+  static void copyTextToClipboard(const QString& text);
+  void setCustomWallpaperDir(const QString& dirPath);
+
+  // Accessibility off-thread throttled helpers (avoid GUI-thread GSettings/Hypr IPC stalls)
+  void setA11yZoomAsync(double zoom);
+
+  // Global desktop appearance (Fonts: sans/serif/mono, Icon Pack, Cursor Theme & Size)
+  QStringList installedFonts(bool monoOnly = false) const;
+  QStringList installedIconThemes() const;
+  QStringList installedCursorThemes() const;
+  QString currentSansFont();
+  QString currentSerifFont();
+  QString currentMonoFont();
+  QString currentIconTheme();
+  QString currentCursorTheme();
+  int currentCursorSize();
+  void applyGlobalFonts(const QString& sans, const QString& serif, const QString& mono);
+  void applyGlobalIconTheme(const QString& theme);
+  void applyGlobalCursor(const QString& theme, int size);
+
+  // Wallpaper discovery & sandboxed thumbnail decoding via lerp-thumb-worker
+  void scanWallpapersAsync();
+  const std::vector<WallpaperItem>& wallpapers() const noexcept { return m_wallpapers; }
+  bool tryGetWallpaperThumb(const QString& path, QImage& out, int maxDim = 480) const;
+  void requestWallpaperThumb(const QString& path, int maxDim = 480, bool priority = false);
+  void cancelPendingThumbs();
+  void applyWallpaper(const QString& path);
+  void setWallpaperAppearance(const QString& mode);
+  void queryActiveDesktopWallpaperAsync();
+
+  // External DDC/CI monitor brightness fallback when /sys/class/backlight is absent
+  bool ddcAvailable() const;
+  int ddcPercent() const noexcept { return m_ddcPercent; }
+  void refreshDdcBrightness();
+  void setDdcBrightness(int pct);
+
+  // Utility helpers
+  static QString currentUserName();
+  static void openTerminalCommand(const QString& cmd);
+
 signals:
   void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
   void monitorsReady();

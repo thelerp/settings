@@ -2539,5 +2539,246 @@ void SettingsBackend::enrollFingerprintAsync(const QString& user, const QString&
 }
 
 // Printers
+void SettingsBackend::discoverPrintersAsync(std::function<void(const QVariantList& devices)> cb) {
+  runAsync(
+      []() {
+        QVariantList devices;
+        const ProcessResult res = runProcessSync(QStringLiteral("lpinfo"), {QStringLiteral("-v")}, 15000);
+        if (res.ok()) {
+          const QStringList lines = res.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+          std::set<std::string> seenUris;
+          for (const QString& raw : lines) {
+            const QString line = raw.trimmed();
+            const int sp = line.indexOf(QLatin1Char(' '));
+            if (sp <= 0) continue;
+            const QString cls = line.left(sp).trimmed();
+            const QString uri = line.mid(sp + 1).trimmed();
+            if (!uri.contains(QStringLiteral("://"))) continue;
+            if (!seenUris.insert(uri.toStdString()).second) continue;
+            devices.append(QVariantMap{
+                {QStringLiteral("deviceClass"), cls},
+                {QStringLiteral("uri"), uri},
+                {QStringLiteral("name"), friendlyPrinterNameFromUri(uri)},
+            });
+          }
+        }
+        return devices;
+      },
+      [cb = std::move(cb)](SettingsBackend*, const QVariantList& devices) {
+        if (cb) cb(devices);
+      });
+}
+
+void SettingsBackend::addPrinterAsync(const QString& name, const QString& uri, const QString& driver,
+                                      std::function<void(bool ok, const QString& err)> cb) {
+  const QString cleanName = name.trimmed();
+  const QString cleanUri = uri.trimmed();
+  const QString cleanDriver = driver.trimmed().isEmpty() ? QStringLiteral("everywhere") : driver.trimmed();
+  if (!PrintersBridge::isValidQueueName(cleanName) || !isAllowedPrinterUri(cleanUri) ||
+      !isAllowedPrinterDriver(cleanDriver)) {
+    if (cb) cb(false, QStringLiteral("Invalid printer name, URI, or driver"));
+    return;
+  }
+
+  runAsync(
+      [cleanName, cleanUri, cleanDriver]() -> std::pair<bool, QString> {
+        const QStringList args = {QStringLiteral("-p"), cleanName, QStringLiteral("-E"),
+                                  QStringLiteral("-v"), cleanUri, QStringLiteral("-m"), cleanDriver};
+        ProcessResult res = runProcessSync(QStringLiteral("lpadmin"), args, 15000);
+        if (!res.ok() && isCupsAuthError(res.stderrText)) {
+          const QString pkexecExe = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+          const QString lpadminExe = QStandardPaths::findExecutable(QStringLiteral("lpadmin"));
+          if (!pkexecExe.isEmpty() && !lpadminExe.isEmpty()) {
+            QStringList pkArgs = {lpadminExe};
+            pkArgs.append(args);
+            res = runProcessSync(pkexecExe, pkArgs, 45000);
+          }
+        }
+        const bool ok = res.ok();
+        return {ok, ok ? QString() : res.errorSummary(QStringLiteral("Could not add printer"))};
+      },
+      [cb = std::move(cb)](SettingsBackend* self, const std::pair<bool, QString>& res) {
+        if (res.first) {
+          self->printers()->refreshStatus();
+        }
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+void SettingsBackend::printTestPageAsync(const QString& queueName,
+                                         std::function<void(bool ok, const QString& err)> cb) {
+  const QString cleanQueue = queueName.trimmed();
+  if (!PrintersBridge::isValidQueueName(cleanQueue)) {
+    if (cb) cb(false, QStringLiteral("Invalid printer queue name"));
+    return;
+  }
+
+  runAsync(
+      [cleanQueue]() -> std::pair<bool, QString> {
+        static const QStringList kTestFiles = {
+            QStringLiteral("/usr/share/cups/data/testprint"),
+            QStringLiteral("/usr/share/cups/data/default-testpage.pdf"),
+        };
+        QString testFile;
+        for (const QString& candidate : kTestFiles) {
+          if (QFileInfo::exists(candidate)) {
+            testFile = candidate;
+            break;
+          }
+        }
+
+        ProcessResult res;
+        if (!testFile.isEmpty()) {
+          res = runProcessSync(QStringLiteral("lp"), {QStringLiteral("-d"), cleanQueue, testFile}, 15000);
+        } else {
+          const QByteArray textPage = "Printer Test Page\n";
+          res = runProcessSync(QStringLiteral("lp"),
+                               {QStringLiteral("-d"), cleanQueue, QStringLiteral("-t"), QStringLiteral("Test Page")},
+                               15000, &textPage);
+        }
+        const bool ok = res.ok();
+        return {ok, ok ? QString() : res.errorSummary(QStringLiteral("Failed to queue test page"))};
+      },
+      [cb = std::move(cb)](SettingsBackend*, const std::pair<bool, QString>& res) {
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+// Color Management
+void SettingsBackend::refreshColorDevicesAsync(std::function<void(const std::vector<ColorDeviceInfo>& devices)> cb) {
+  runAsync(
+      []() {
+        std::vector<ColorDeviceInfo> devices;
+        const ProcessResult res = runProcessSync(QStringLiteral("colormgr"), {QStringLiteral("get-devices")}, 10000);
+        if (res.ok()) {
+          ColorDeviceInfo cur;
+          bool hasCur = false;
+          QString curVendor;
+          QString curObjectPath;
+          bool inProfile = false;
+          QString curProfileId;
+          QString curProfileTitle;
+
+          auto flushProfile = [&]() {
+            if (!inProfile) return;
+            const QString label = !curProfileTitle.isEmpty() ? curProfileTitle : curProfileId;
+            if (!label.isEmpty()) {
+              if (cur.activeProfile.isEmpty()) cur.activeProfile = label;
+              cur.profiles.append(label);
+            }
+            inProfile = false;
+            curProfileId.clear();
+            curProfileTitle.clear();
+          };
+
+          auto flushDevice = [&]() {
+            if (!hasCur) return;
+            flushProfile();
+            if (cur.id.isEmpty()) cur.id = curObjectPath;
+            if (cur.model.isEmpty()) cur.model = curVendor.isEmpty() ? cur.id : curVendor;
+            else if (!curVendor.isEmpty() && !cur.model.startsWith(curVendor, Qt::CaseInsensitive)) {
+              cur.model = curVendor + QLatin1Char(' ') + cur.model;
+            }
+            if (!cur.id.isEmpty()) devices.push_back(std::move(cur));
+            cur = ColorDeviceInfo{};
+            hasCur = false;
+            curVendor.clear();
+            curObjectPath.clear();
+          };
+
+          const QStringList lines = res.stdoutText.split(QLatin1Char('\n'));
+          for (const QString& rawLine : lines) {
+            const QString line = rawLine.trimmed();
+            if (line.isEmpty()) continue;
+            if (line.startsWith(QLatin1String("Object Path:"))) {
+              flushDevice();
+              hasCur = true;
+              curObjectPath = line.mid(12).trimmed();
+              continue;
+            }
+            if (!hasCur) continue;
+            if (line.startsWith(QLatin1String("Profile ")) && line.endsWith(QLatin1Char(':'))) {
+              flushProfile();
+              inProfile = true;
+              continue;
+            }
+            const int colon = line.indexOf(QLatin1Char(':'));
+            if (colon <= 0) continue;
+            const QString key = line.left(colon).trimmed();
+            const QString val = line.mid(colon + 1).trimmed();
+            if (inProfile) {
+              if (key == QLatin1String("Profile ID")) curProfileId = val;
+              else if (key == QLatin1String("Title")) curProfileTitle = val;
+            } else {
+              if (key == QLatin1String("Device ID")) cur.id = val;
+              else if (key == QLatin1String("Model")) cur.model = val;
+              else if (key == QLatin1String("Vendor")) curVendor = val;
+              else if (key == QLatin1String("Type")) cur.kind = val;
+              else if (key == QLatin1String("Enabled")) {
+                cur.enabled = (val.compare(QLatin1String("no"), Qt::CaseInsensitive) != 0 &&
+                               val.compare(QLatin1String("false"), Qt::CaseInsensitive) != 0);
+              }
+            }
+          }
+          flushDevice();
+        }
+        return devices;
+      },
+      [cb = std::move(cb)](SettingsBackend*, const std::vector<ColorDeviceInfo>& devices) {
+        if (cb) cb(devices);
+      });
+}
+
+void SettingsBackend::setColorDeviceEnabledAsync(const QString& deviceId, bool enabled,
+                                                 std::function<void(bool ok)> cb) {
+  const QString cleanId = deviceId.trimmed();
+  if (cleanId.isEmpty() || cleanId.startsWith(QLatin1Char('-')) || hasControlChars(cleanId)) {
+    if (cb) cb(false);
+    return;
+  }
+
+  runAsync(
+      [cleanId, enabled]() {
+        const ProcessResult res = runProcessSync(
+            QStringLiteral("colormgr"),
+            {QStringLiteral("device-set-enabled"), cleanId, enabled ? QStringLiteral("true") : QStringLiteral("false")},
+            10000);
+        return res.ok();
+      },
+      [cb = std::move(cb)](SettingsBackend*, bool ok) {
+        if (cb) cb(ok);
+      });
+}
+
+// System About & Wallpaper Extras
+QString SettingsBackend::systemHardwareModel() const {
+  QString vendor = readDmiFile(QStringLiteral("sys_vendor"));
+  QString product = readDmiFile(QStringLiteral("product_name"));
+  if (vendor.isEmpty() && product.isEmpty()) {
+    vendor = readDmiFile(QStringLiteral("board_vendor"));
+    product = readDmiFile(QStringLiteral("board_name"));
+  }
+  if (!vendor.isEmpty() && !product.isEmpty()) {
+    if (product.startsWith(vendor, Qt::CaseInsensitive)) return product;
+    return vendor + QLatin1Char(' ') + product;
+  }
+  return !product.isEmpty() ? product : vendor;
+}
+
+QString SettingsBackend::systemFirmwareVersion() const {
+  return readDmiFile(QStringLiteral("bios_version"));
+}
+
+void SettingsBackend::copyTextToClipboard(const QString& text) {
+  if (QClipboard* cb = QGuiApplication::clipboard()) {
+    cb->setText(text);
+  }
+}
+
+void SettingsBackend::setCustomWallpaperDir(const QString& dirPath) {
+  const QString trimmed = dirPath.trimmed();
+  settings().bar().wallpaperDir.set(trimmed);
+  scanWallpapersAsync();
+}
 
 } // namespace lerp::settings
