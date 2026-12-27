@@ -1081,8 +1081,54 @@ void buildDisplayDetailPage(FlexItem* root, PageContext& ctx) {
 void buildSoundPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* audio = be->audio();
+  auto& sys = be->settings().system();
 
-  auto* outGroup = makeGroup(root, QStringLiteral("Output"));
+  QPointer<Window> safeWin(ctx.win);
+  auto* testSpeakersBtn = makeActionButton(
+      QStringLiteral("Test Speakers…"), ButtonVariant::Utility,
+      [be, safeWin]() {
+        if (!safeWin) return;
+        auto* channelRow = lerp::kit::ui::HStack()
+                               .spacing(Tokens::Space::Sm)
+                               .justify(FlexJustify::Center)
+                               .children(
+                                   lerp::kit::ui::Button(QStringLiteral("Left"))
+                                       .icon(IconId::Volume)
+                                       .variant(ButtonVariant::Secondary)
+                                       .radius(Tokens::Radius::Md)
+                                       .controlHeight(Tokens::ControlSize::Md)
+                                       .onClick([be]() { be->playTestSound(QStringLiteral("left")); })
+                                       .grow(1.0),
+                                   lerp::kit::ui::Button(QStringLiteral("Right"))
+                                       .icon(IconId::Volume)
+                                       .variant(ButtonVariant::Secondary)
+                                       .radius(Tokens::Radius::Md)
+                                       .controlHeight(Tokens::ControlSize::Md)
+                                       .onClick([be]() { be->playTestSound(QStringLiteral("right")); })
+                                       .grow(1.0),
+                                   lerp::kit::ui::Button(QStringLiteral("Both"))
+                                       .icon(IconId::Speaker)
+                                       .variant(ButtonVariant::Primary)
+                                       .radius(Tokens::Radius::Md)
+                                       .controlHeight(Tokens::ControlSize::Md)
+                                       .onClick([be]() { be->playTestSound(QStringLiteral("both")); })
+                                       .grow(1.0))
+                               .get();
+
+        showAlertDialog(safeWin, {
+            .icon = IconId::Speaker,
+            .heading = QStringLiteral("Test Speakers"),
+            .body = QStringLiteral("Play a test tone on each audio channel to verify speaker output."),
+            .extraChild = channelRow,
+            .responses = {
+                {QStringLiteral("close"), QStringLiteral("Close"), RowTone::Default, true},
+            },
+            .onResponse = {},
+        });
+      },
+      Tokens::ControlSize::Sm);
+
+  auto* outGroup = makeGroup(root, QStringLiteral("Output"), testSpeakersBtn);
   auto sinkNames = std::make_shared<QStringList>();
   auto* outCombo = addComboRow(outGroup, QStringLiteral("Output device"), {},
                                {QStringLiteral("Default Output")}, 0,
@@ -1093,20 +1139,41 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
                                },
                                IconId::Speaker);
 
-  // Native SliderRow for output volume with clickable mute prefix button
   auto mutedPtr = std::make_shared<bool>(false);
-  auto* muteBtn = makeIconButton(IconId::Volume, {}, Tokens::ControlSize::Sm, 15.0, ButtonVariant::Ghost);
-  muteBtn->setOnClick([be, muteBtn, mutedPtr]() {
+  auto* muteBtn = makeIconButton(IconId::Volume, {}, Tokens::ControlSize::Sm, Tokens::Type::TitleSm, ButtonVariant::Ghost);
+  QPointer<Button> safeMuteBtn(muteBtn);
+  muteBtn->setOnClick([be, safeMuteBtn, mutedPtr]() {
     *mutedPtr = !*mutedPtr;
     be->setOutputMuted(*mutedPtr);
-    muteBtn->setIcon(*mutedPtr ? IconId::VolumeMute : IconId::Volume);
+    if (safeMuteBtn) safeMuteBtn->setIcon(*mutedPtr ? IconId::VolumeMute : IconId::Volume);
   });
 
+  const double initMaxVol = sys.overamplification.get() ? 150.0 : 100.0;
   auto* outVolRow = addNativeSliderRow(
       outGroup, QStringLiteral("Output volume"), {},
-      0, 100, 1, 70, QStringLiteral("%"), 0,
+      0.0, initMaxVol, 1.0, 70.0, QStringLiteral("%"), 0,
       [be](double v) { be->setOutputVolumePercent(static_cast<int>(std::lround(v))); });
   outVolRow->addPrefix(muteBtn);
+
+  outGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Overamplification"))
+          .subtitle(QStringLiteral("Allow volume above 100%"))
+          .icon(IconId::Volume, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(sys.overamplification, ctx.pageScope))
+          .get());
+
+  QPointer<SliderRow> safeOutVolRow(outVolRow);
+  QPointer<SettingsBackend> safeBe(be);
+  sys.overamplification.observe(ctx.pageScope, [safeBe, safeOutVolRow](bool allowBoost) {
+    if (!safeOutVolRow) return;
+    const double prevVol = safeOutVolRow->value();
+    const double maxVol = allowBoost ? 150.0 : 100.0;
+    safeOutVolRow->setRange(0.0, maxVol);
+    if (!allowBoost && prevVol > 100.0) {
+      safeOutVolRow->setValue(100.0);
+      if (safeBe) safeBe->setOutputVolumePercent(100);
+    }
+  }, false);
 
   auto balSlider = addFormattedSliderRow(
       outGroup, QStringLiteral("Balance"), {},
@@ -1116,7 +1183,8 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
         return v < 0 ? QStringLiteral("L %1%").arg(static_cast<int>(std::lround(-v * 100)))
                      : QStringLiteral("R %1%").arg(static_cast<int>(std::lround(v * 100)));
       },
-      [be](double v) { be->setSinkBalanceAsync(v); }, QStringLiteral("Left"), QStringLiteral("Right"));
+      [be](double v) { be->setSinkBalanceAsync(v); }, QStringLiteral("Left"), QStringLiteral("Right"),
+      true, IconId::Sliders);
 
   auto* inGroup = makeGroup(root, QStringLiteral("Input"));
   auto srcNames = std::make_shared<QStringList>();
@@ -1131,19 +1199,50 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
   auto* inVol = addNativeSliderRow(
       inGroup, QStringLiteral("Input volume"), {},
       0, 100, 1, 75, QStringLiteral("%"), 0,
-      [be](double v) { be->setInputVolumePercent(static_cast<int>(std::lround(v))); });
+      [be](double v) { be->setInputVolumePercent(static_cast<int>(std::lround(v))); },
+      IconId::Mic);
 
-  auto* fxGroup = makeGroup(root, QStringLiteral("Sound Effects"));
-  fxGroup->addRow(
+  auto* soundsGroup = makeGroup(root, QStringLiteral("Sounds"));
+  addNavRow(soundsGroup, QStringLiteral("Volume Levels"),
+            QStringLiteral("Adjust per-application audio levels"), {},
+            IconId::Sliders,
+            [nav = ctx.navigate]() { nav(QStringLiteral("sound-levels"), {}); });
+
+  Label* alertValLbl = nullptr;
+  auto* alertRow = lerp::kit::ui::ActionRow(QStringLiteral("Alert Sound"))
+                       .subtitle(QStringLiteral("Choose the sound played for system alerts"))
+                       .icon(IconId::Bell, ColorRole::TextMuted)
+                       .chevron(true)
+                       .onActivated([nav = ctx.navigate]() { nav(QStringLiteral("sound-alerts"), {}); })
+                       .get();
+  alertValLbl = lerp::kit::ui::Text(formatAlertSoundValue(sys.alertSound.get()))
+                    .fontSize(Tokens::Type::BodySm)
+                    .color(ColorRole::TextSecondary)
+                    .get();
+  alertRow->addSuffix(alertValLbl);
+  soundsGroup->addRow(alertRow);
+
+  QPointer<Label> safeAlertLbl(alertValLbl);
+  sys.alertSound.observe(ctx.pageScope, [safeAlertLbl](const QString& val) {
+    if (safeAlertLbl) safeAlertLbl->setText(formatAlertSoundValue(val));
+  }, false);
+
+  soundsGroup->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Play interface sound effects"))
           .subtitle(QStringLiteral("Subtle feedback for notifications, alerts, and system events"))
           .icon(IconId::Volume, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(be->settings().system().uiSounds, ctx.pageScope))
+          .bindChecked(SettingsCore::bind(sys.uiSounds, ctx.pageScope))
           .get());
 
-  auto applyAudioSnap = [outCombo, inCombo, outVolRow, muteBtn, mutedPtr, inVol, balSlider, sinkNames, srcNames](
+  QPointer<ComboRow> safeOutCombo(outCombo);
+  QPointer<ComboRow> safeInCombo(inCombo);
+  QPointer<SliderRow> safeInVol(inVol);
+
+  auto applyAudioSnap = [be, safeOutCombo, safeInCombo, safeOutVolRow, safeMuteBtn, mutedPtr,
+                         safeInVol, balSlider, sinkNames, srcNames](
                             const lerp::core::AudioStateInfo& snap) {
     if (!snap.available) return;
+    const int maxOutPct = be->settings().system().overamplification.get() ? 150 : 100;
     std::vector<QString> sLabels;
     sinkNames->clear();
     int selSink = 0;
@@ -1155,17 +1254,21 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
       if (s.isDefault || (!foundSink && !snap.sinkName.isEmpty() && s.name == snap.sinkName)) {
         selSink = i;
         foundSink = true;
-        outVolRow->setValue(std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, 100));
+        if (safeOutVolRow) {
+          safeOutVolRow->setValue(std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, maxOutPct));
+        }
         *mutedPtr = s.muted;
-        muteBtn->setIcon(s.muted ? IconId::VolumeMute : IconId::Volume);
+        if (safeMuteBtn) safeMuteBtn->setIcon(s.muted ? IconId::VolumeMute : IconId::Volume);
       }
     }
-    if (!sLabels.empty()) {
-      outCombo->setOptions(sLabels);
-      outCombo->setSelectedIndex(selSink);
-    } else {
-      outCombo->setOptions({QStringLiteral("Default Output")});
-      outCombo->setSelectedIndex(0);
+    if (safeOutCombo) {
+      if (!sLabels.empty()) {
+        safeOutCombo->setOptions(sLabels);
+        safeOutCombo->setSelectedIndex(selSink);
+      } else {
+        safeOutCombo->setOptions({QStringLiteral("Default Output")});
+        safeOutCombo->setSelectedIndex(0);
+      }
     }
 
     std::vector<QString> inLabels;
@@ -1179,15 +1282,19 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
       if (s.isDefault || (!foundSrc && !snap.sourceName.isEmpty() && s.name == snap.sourceName)) {
         selSrc = i;
         foundSrc = true;
-        inVol->setValue(std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, 100));
+        if (safeInVol) {
+          safeInVol->setValue(std::clamp(static_cast<int>(std::lround(s.volume * 100.0)), 0, 100));
+        }
       }
     }
-    if (!inLabels.empty()) {
-      inCombo->setOptions(inLabels);
-      inCombo->setSelectedIndex(selSrc);
-    } else {
-      inCombo->setOptions({QStringLiteral("Default Microphone")});
-      inCombo->setSelectedIndex(0);
+    if (safeInCombo) {
+      if (!inLabels.empty()) {
+        safeInCombo->setOptions(inLabels);
+        safeInCombo->setSelectedIndex(selSrc);
+      } else {
+        safeInCombo->setOptions({QStringLiteral("Default Microphone")});
+        safeInCombo->setSelectedIndex(0);
+      }
     }
 
     balSlider.setValue(std::clamp(snap.balance, -1.0, 1.0));
@@ -1197,7 +1304,6 @@ void buildSoundPage(FlexItem* root, PageContext& ctx) {
   audio->refreshSoundInfo();
 }
 
-// Notifications Page
 void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
   auto& s = ctx.backend->settings();
   auto* g1 = makeGroup(root, QStringLiteral("Alerts & Banners"));
