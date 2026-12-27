@@ -1528,7 +1528,9 @@ void buildSoundAlertsPage(FlexItem* root, PageContext& ctx) {
 
 // Notifications Page
 void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
-  auto& s = ctx.backend->settings();
+  auto* be = ctx.backend;
+  auto& s = be->settings();
+
   auto* g1 = makeGroup(root, QStringLiteral("Alerts & Banners"));
   g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Enable notifications"))
@@ -1541,6 +1543,12 @@ void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
           .subtitle(QStringLiteral("Silence incoming banners and alerts while keeping history"))
           .icon(IconId::BellOff, ColorRole::TextMuted)
           .bindChecked(SettingsCore::bind(s.notifications().notifDnd, ctx.pageScope))
+          .get());
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Lock Screen Notifications"))
+          .subtitle(QStringLiteral("Show notification previews while the screen is locked"))
+          .icon(IconId::Lock, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(s.notifications().lockScreenNotifications, ctx.pageScope))
           .get());
   g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Notification sounds"))
@@ -1558,30 +1566,104 @@ void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
                QStringLiteral("Preview banner layout and sound delivery"),
                makeActionButton(QStringLiteral("Send Test"), ButtonVariant::Utility, [toast = ctx.showToast]() {
                  QProcess::startDetached(QStringLiteral("notify-send"),
-                                         {QStringLiteral("-a"), QStringLiteral("Lerp Settings"),
+                                         {QStringLiteral("-a"), QStringLiteral("Settings"),
                                           QStringLiteral("Notifications Active"),
                                           QStringLiteral("Desktop banners are working properly.")});
                  if (toast) toast(QStringLiteral("Test notification sent"));
                }, Tokens::ControlSize::Sm),
                IconId::Bell);
+
+  auto apps = std::make_shared<std::vector<InstalledAppInfo>>(be->installedApps());
+  auto queryPtr = std::make_shared<QString>();
+  auto* appSearch = lerp::kit::ui::SearchField(QStringLiteral("Filter applications…"))
+                        .showNavigation(false)
+                        .get();
+  appSearch->setFixedWidth(kAppSearchWidth);
+
+  auto* appsGroup = makeGroup(root, QStringLiteral("App Notifications"), appSearch,
+                              QStringLiteral("Choose which installed applications can send notifications"));
+
+  struct AppRowEntry {
+    QString desktopId;
+    QPointer<SwitchRow> row;
+  };
+  auto rowEntries = std::make_shared<std::vector<AppRowEntry>>();
+  auto syncingApps = std::make_shared<bool>(false);
+  QPointer<PreferencesGroup> safeAppsGroup(appsGroup);
+
+  auto rebuildAppRows = [&s, apps, queryPtr, rowEntries, syncingApps, safeAppsGroup]() {
+    if (!safeAppsGroup) return;
+    safeAppsGroup->clearRows();
+    rowEntries->clear();
+
+    const QString needle = queryPtr->trimmed();
+    const QStringList mutedList = s.notifications().mutedApps.get();
+    const QSet<QString> mutedSet(mutedList.cbegin(), mutedList.cend());
+
+    int shown = 0;
+    int totalMatches = 0;
+    for (const auto& app : *apps) {
+      if (!needle.isEmpty() &&
+          !app.name.contains(needle, Qt::CaseInsensitive) &&
+          !app.comment.contains(needle, Qt::CaseInsensitive) &&
+          !app.desktopId.contains(needle, Qt::CaseInsensitive)) {
+        continue;
+      }
+      ++totalMatches;
+      if (shown >= kMaxVisibleAppRows) continue;
+
+      const QString desktopId = app.desktopId;
+      const bool allowed = !mutedSet.contains(desktopId);
+      const QString subtitle = !app.comment.isEmpty() ? app.comment : app.desktopId;
+
+      auto* row = addSwitchRow(safeAppsGroup, app.name, subtitle, allowed,
+                               [&s, desktopId, syncingApps](bool allow) {
+                                 if (*syncingApps) return;
+                                 QStringList next = s.notifications().mutedApps.get();
+                                 if (allow) {
+                                   next.removeAll(desktopId);
+                                 } else if (!next.contains(desktopId)) {
+                                   next.append(desktopId);
+                                 }
+                                 s.notifications().mutedApps.set(next);
+                               });
+      rowEntries->push_back({desktopId, row});
+      ++shown;
+    }
+
+    if (totalMatches > kMaxVisibleAppRows) {
+      addActionRow(
+          safeAppsGroup,
+          QStringLiteral("Showing %1 of %2 applications").arg(kMaxVisibleAppRows).arg(totalMatches),
+          QStringLiteral("Use the search box to find more applications"),
+          nullptr, IconId::Info);
+    } else if (shown == 0) {
+      addEmptyStatusRow(safeAppsGroup, IconId::Search,
+                        apps->empty() ? QStringLiteral("No applications found")
+                                      : QStringLiteral("No matching applications"),
+                        apps->empty() ? QStringLiteral("Installed desktop applications will appear here.")
+                                      : QStringLiteral("Try a different search term."));
+    }
+    relayoutAncestors(safeAppsGroup);
+  };
+
+  appSearch->setOnTextChanged([queryPtr, rebuildAppRows](const QString& text) {
+    *queryPtr = text;
+    rebuildAppRows();
+  });
+
+  s.notifications().mutedApps.observe(ctx.pageScope, [rowEntries, syncingApps](const QStringList& mutedList) {
+    const QSet<QString> mutedSet(mutedList.cbegin(), mutedList.cend());
+    *syncingApps = true;
+    for (const auto& entry : *rowEntries) {
+      if (entry.row) entry.row->setChecked(!mutedSet.contains(entry.desktopId));
+    }
+    *syncingApps = false;
+  }, false);
+
+  rebuildAppRows();
 }
 
-// Focus Page
-void buildFocusPage(FlexItem* root, PageContext& ctx) {
-  auto& s = ctx.backend->settings();
-  auto* g1 = makeGroup(root, QStringLiteral("Focus & Attention"));
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Do Not Disturb"))
-          .subtitle(QStringLiteral("Pause notification popups and sounds across the desktop"))
-          .icon(IconId::Moon, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(s.notifications().notifDnd, ctx.pageScope))
-          .get());
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Keep Awake (Caffeine)"))
-          .subtitle(QStringLiteral("Prevent automatic screen dimming, locking, and system sleep"))
-          .icon(IconId::Zap, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(s.power().keepAwake, ctx.pageScope))
-          .get());
-}
+// Color Management Page
 
 } // namespace lerp::settings
