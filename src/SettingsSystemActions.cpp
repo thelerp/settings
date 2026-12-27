@@ -1989,5 +1989,356 @@ bool SettingsBackend::removeAutostartEntry(const QString& filePath) {
 }
 
 // Network / VPN / Proxy / Hidden Wi-Fi
+void SettingsBackend::connectHiddenWifiAsync(const QString& ssid, const QString& password,
+                                             std::function<void(bool ok, const QString& err)> cb) {
+  const QString cleanSsid = ssid.trimmed();
+  if (!NetworkBridge::isValidWifiSsid(cleanSsid) || cleanSsid.startsWith(QLatin1Char('-')) ||
+      hasControlChars(password)) {
+    if (cb) cb(false, QStringLiteral("Invalid Wi-Fi network name or password"));
+    return;
+  }
+
+  runAsync(
+      [cleanSsid, pw = password]() mutable -> std::pair<bool, QString> {
+        ScopedStringScrubber pwGuard{pw};
+
+        QStringList addArgs = {QStringLiteral("-g"), QStringLiteral("uuid"), QStringLiteral("--"),
+                               QStringLiteral("connection"), QStringLiteral("add"),
+                               QStringLiteral("type"), QStringLiteral("wifi"),
+                               QStringLiteral("con-name"), cleanSsid,
+                               QStringLiteral("ssid"), cleanSsid,
+                               QStringLiteral("--"), QStringLiteral("wifi.hidden"), QStringLiteral("yes")};
+        if (!pw.isEmpty()) {
+          addArgs << QStringLiteral("wifi-sec.key-mgmt") << QStringLiteral("wpa-psk");
+        }
+        const ProcessResult addRes = runProcessSync(QStringLiteral("nmcli"), addArgs, 15000);
+        if (!addRes.ok()) {
+          return {false, addRes.errorSummary(QStringLiteral("Could not create hidden Wi-Fi profile"))};
+        }
+
+        const QString uuid = extractUuid(addRes.stdoutText);
+        if (uuid.isEmpty()) {
+          return {false, QStringLiteral("Could not identify created Wi-Fi profile")};
+        }
+
+        QStringList upArgs = {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("up"),
+                              QStringLiteral("uuid"), uuid};
+        QTemporaryFile passwdFile(QDir::tempPath() + QStringLiteral("/lerp-nm-XXXXXX.psk"));
+        passwdFile.setAutoRemove(true);
+        if (!pw.isEmpty()) {
+          if (!passwdFile.open()) {
+            runProcessSync(QStringLiteral("nmcli"),
+                           {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("delete"),
+                            QStringLiteral("uuid"), uuid},
+                           10000);
+            return {false, QStringLiteral("Could not create temporary credentials file")};
+          }
+          passwdFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+          QByteArray line = QByteArrayLiteral("802-11-wireless-security.psk:") + pw.toUtf8() + '\n';
+          ScopedByteScrubber lineGuard{line};
+          const bool wrote = (passwdFile.write(line) == line.size()) && passwdFile.flush();
+          passwdFile.close();
+          if (!wrote) {
+            runProcessSync(QStringLiteral("nmcli"),
+                           {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("delete"),
+                            QStringLiteral("uuid"), uuid},
+                           10000);
+            return {false, QStringLiteral("Could not write temporary credentials file")};
+          }
+          upArgs << QStringLiteral("passwd-file") << passwdFile.fileName();
+        }
+
+        const ProcessResult upRes = runProcessSync(QStringLiteral("nmcli"), upArgs, 25000);
+        if (!upRes.ok()) {
+          runProcessSync(QStringLiteral("nmcli"),
+                         {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("delete"),
+                          QStringLiteral("uuid"), uuid},
+                         10000);
+          return {false, upRes.errorSummary(QStringLiteral("Could not connect to hidden Wi-Fi network"))};
+        }
+        return {true, QString()};
+      },
+      [cb = std::move(cb)](SettingsBackend* self, const std::pair<bool, QString>& res) {
+        if (res.first) {
+          self->network()->refreshWifiState();
+          self->network()->refreshWifiAccessPoints();
+        }
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+void SettingsBackend::importVpnFileAsync(const QString& type, const QString& filePath,
+                                         std::function<void(bool ok, const QString& err)> cb) {
+  const QString cleanType = type.trimmed().toLower();
+  const QString cleanPath = filePath.trimmed();
+  const QFileInfo fi(cleanPath);
+  const QString canonPath = fi.canonicalFilePath();
+  if (!isAllowedVpnType(cleanType) || cleanPath.isEmpty() || hasControlChars(cleanPath) ||
+      !fi.exists() || !fi.isFile() || canonPath.isEmpty() ||
+      canonPath.startsWith(QLatin1Char('-')) || hasControlChars(canonPath)) {
+    if (cb) cb(false, QStringLiteral("Invalid VPN type or configuration file"));
+    return;
+  }
+
+  const QStringList args = {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("import"),
+                            QStringLiteral("type"), cleanType, QStringLiteral("file"), canonPath};
+
+  runAsync(
+      [args]() -> std::pair<bool, QString> {
+        const ProcessResult res = runProcessSync(QStringLiteral("nmcli"), args, 15000);
+        const bool ok = res.ok();
+        return {ok, ok ? QString() : res.errorSummary(QStringLiteral("Could not import VPN profile"))};
+      },
+      [cb = std::move(cb)](SettingsBackend* self, const std::pair<bool, QString>& res) {
+        if (res.first) {
+          self->network()->refreshVpnList();
+          self->network()->refreshServices();
+        }
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+void SettingsBackend::addWiredProfileAsync(const QString& name, const QString& ifname,
+                                           const QVariantMap& details,
+                                           std::function<void(bool ok, const QString& err)> cb) {
+  const QString cleanName = name.trimmed();
+  const QString cleanIf = ifname.trimmed();
+  if (cleanName.isEmpty() || cleanName.startsWith(QLatin1Char('-')) || hasControlChars(cleanName)) {
+    if (cb) cb(false, QStringLiteral("Invalid profile name"));
+    return;
+  }
+  if (!cleanIf.isEmpty() && !NetworkBridge::isValidIfname(cleanIf)) {
+    if (cb) cb(false, QStringLiteral("Invalid Ethernet interface name"));
+    return;
+  }
+
+  QStringList modArgs;
+  if (details.contains(QStringLiteral("autoconnect"))) {
+    modArgs << QStringLiteral("connection.autoconnect")
+            << (details.value(QStringLiteral("autoconnect")).toBool() ? QStringLiteral("yes") : QStringLiteral("no"));
+  }
+  const QString ipv4Method = details.value(QStringLiteral("ipv4Method"),
+                                           details.value(QStringLiteral("ipv4_method"))).toString().trimmed().toLower();
+  if (ipv4Method == QLatin1String("auto") || ipv4Method == QLatin1String("manual") ||
+      ipv4Method == QLatin1String("link-local") || ipv4Method == QLatin1String("shared") ||
+      ipv4Method == QLatin1String("disabled")) {
+    modArgs << QStringLiteral("ipv4.method") << ipv4Method;
+  }
+
+  const QString ip = details.value(QStringLiteral("ipv4Address"),
+                                   details.value(QStringLiteral("ip"))).toString().trimmed();
+  if (!ip.isEmpty()) {
+    QString hostPart = ip;
+    int prefix = details.value(QStringLiteral("ipv4Prefix"), 24).toInt();
+    if (details.contains(QStringLiteral("ipv4Mask"))) {
+      bool okMask = false;
+      const int p = NetworkBridge::maskToPrefix(details.value(QStringLiteral("ipv4Mask")).toString().trimmed(), &okMask);
+      if (okMask) prefix = p;
+    }
+    const qsizetype slash = ip.indexOf(QLatin1Char('/'));
+    if (slash >= 0) {
+      hostPart = ip.left(slash).trimmed();
+      bool okPref = false;
+      prefix = ip.mid(slash + 1).trimmed().toInt(&okPref);
+      if (!okPref || prefix < 1 || prefix > 32) {
+        if (cb) cb(false, QStringLiteral("Invalid IPv4 prefix length"));
+        return;
+      }
+    }
+    QHostAddress parsedIp;
+    if (!parsedIp.setAddress(hostPart) || parsedIp.protocol() != QAbstractSocket::IPv4Protocol) {
+      if (cb) cb(false, QStringLiteral("Invalid IPv4 address"));
+      return;
+    }
+    prefix = std::clamp(prefix, 1, 32);
+    modArgs << QStringLiteral("ipv4.addresses")
+            << QStringLiteral("%1/%2").arg(parsedIp.toString()).arg(prefix);
+  }
+
+  const QString gw = details.value(QStringLiteral("ipv4Gateway"),
+                                   details.value(QStringLiteral("gateway"))).toString().trimmed();
+  if (!gw.isEmpty()) {
+    QHostAddress parsedGw;
+    if (!parsedGw.setAddress(gw) || parsedGw.protocol() != QAbstractSocket::IPv4Protocol) {
+      if (cb) cb(false, QStringLiteral("Invalid IPv4 gateway address"));
+      return;
+    }
+    modArgs << QStringLiteral("ipv4.gateway") << parsedGw.toString();
+  }
+
+  if (details.contains(QStringLiteral("dns"))) {
+    QStringList rawDns;
+    const QVariant dv = details.value(QStringLiteral("dns"));
+    if (dv.typeId() == QMetaType::QStringList) {
+      rawDns = dv.toStringList();
+    } else {
+      rawDns = dv.toString().split(QRegularExpression(QStringLiteral("[,\\s]+")), Qt::SkipEmptyParts);
+    }
+    QStringList validDns;
+    for (const QString& entry : rawDns) {
+      const QString trimmed = entry.trimmed();
+      if (trimmed.isEmpty()) continue;
+      QHostAddress parsedDns;
+      if (!parsedDns.setAddress(trimmed) || parsedDns.protocol() != QAbstractSocket::IPv4Protocol) {
+        if (cb) cb(false, QStringLiteral("Invalid DNS server address: %1").arg(trimmed));
+        return;
+      }
+      validDns.append(parsedDns.toString());
+    }
+    if (!validDns.isEmpty()) {
+      modArgs << QStringLiteral("ipv4.dns") << validDns.join(QLatin1Char(','));
+    }
+  }
+
+  if (details.contains(QStringLiteral("ignoreAutoDns"))) {
+    modArgs << QStringLiteral("ipv4.ignore-auto-dns")
+            << (details.value(QStringLiteral("ignoreAutoDns")).toBool() ? QStringLiteral("yes") : QStringLiteral("no"));
+  }
+  const QString ipv6Method = details.value(QStringLiteral("ipv6Method"),
+                                           details.value(QStringLiteral("ipv6_method"))).toString().trimmed().toLower();
+  if (ipv6Method == QLatin1String("auto") || ipv6Method == QLatin1String("dhcp") ||
+      ipv6Method == QLatin1String("manual") || ipv6Method == QLatin1String("link-local") ||
+      ipv6Method == QLatin1String("ignore") || ipv6Method == QLatin1String("disabled") ||
+      ipv6Method == QLatin1String("shared")) {
+    modArgs << QStringLiteral("ipv6.method") << ipv6Method;
+  }
+  if (details.contains(QStringLiteral("mtu"))) {
+    const int mtu = details.value(QStringLiteral("mtu")).toInt();
+    if (mtu == 0 || (mtu >= 68 && mtu <= 9000)) {
+      modArgs << QStringLiteral("802-3-ethernet.mtu") << QString::number(mtu);
+    }
+  }
+
+  runAsync(
+      [cleanName, cleanIf, modArgs]() -> std::pair<bool, QString> {
+        QStringList addArgs = {QStringLiteral("-g"), QStringLiteral("uuid"), QStringLiteral("--"),
+                               QStringLiteral("connection"), QStringLiteral("add"),
+                               QStringLiteral("type"), QStringLiteral("ethernet"),
+                               QStringLiteral("con-name"), cleanName};
+        if (!cleanIf.isEmpty()) {
+          addArgs << QStringLiteral("ifname") << cleanIf;
+        }
+        const ProcessResult addRes = runProcessSync(QStringLiteral("nmcli"), addArgs, 15000);
+        if (!addRes.ok()) {
+          return {false, addRes.errorSummary(QStringLiteral("Could not create wired profile"))};
+        }
+
+        const QString uuid = extractUuid(addRes.stdoutText);
+        if (!modArgs.isEmpty()) {
+          if (uuid.isEmpty()) {
+            return {false, QStringLiteral("Created profile but could not read its UUID to apply details")};
+          }
+          QStringList fullMod = {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("modify"),
+                                 QStringLiteral("uuid"), uuid};
+          fullMod.append(modArgs);
+          const ProcessResult modRes = runProcessSync(QStringLiteral("nmcli"), fullMod, 15000);
+          if (!modRes.ok()) {
+            runProcessSync(QStringLiteral("nmcli"),
+                           {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("delete"),
+                            QStringLiteral("uuid"), uuid},
+                           10000);
+            return {false, modRes.errorSummary(QStringLiteral("Could not apply wired profile details"))};
+          }
+        }
+        return {true, QString()};
+      },
+      [cb = std::move(cb)](SettingsBackend* self, const std::pair<bool, QString>& res) {
+        if (res.first) {
+          self->network()->refreshServices();
+        }
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+QVariantMap SettingsBackend::globalProxyStatus() const {
+  const bool available = GSettingsBridge::isGioAvailable();
+  const QString mode = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy"),
+                                                QStringLiteral("mode"),
+                                                QStringLiteral("none")).toString();
+  const QString pacUrl = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy"),
+                                                  QStringLiteral("autoconfig-url"),
+                                                  QString()).toString();
+  const QStringList ignoreHosts = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy"),
+                                                           QStringLiteral("ignore-hosts"),
+                                                           QStringList()).toStringList();
+  const QString httpHost = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy.http"),
+                                                    QStringLiteral("host"),
+                                                    QString()).toString();
+  const int httpPort = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy.http"),
+                                                QStringLiteral("port"), 8080).toInt();
+  const QString httpsHost = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy.https"),
+                                                     QStringLiteral("host"),
+                                                     QString()).toString();
+  const int httpsPort = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy.https"),
+                                                 QStringLiteral("port"), 0).toInt();
+  const QString socksHost = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy.socks"),
+                                                     QStringLiteral("host"),
+                                                     QString()).toString();
+  const int socksPort = GSettingsBridge::readKey(QStringLiteral("org.gnome.system.proxy.socks"),
+                                                 QStringLiteral("port"), 0).toInt();
+  return {
+      {QStringLiteral("available"), available},
+      {QStringLiteral("enabled"), mode != QLatin1String("none")},
+      {QStringLiteral("mode"), mode},
+      {QStringLiteral("pacUrl"), pacUrl},
+      {QStringLiteral("ignoreHosts"), ignoreHosts},
+      {QStringLiteral("httpHost"), httpHost},
+      {QStringLiteral("httpPort"), httpPort},
+      {QStringLiteral("httpsHost"), httpsHost},
+      {QStringLiteral("httpsPort"), httpsPort},
+      {QStringLiteral("socksHost"), socksHost},
+      {QStringLiteral("socksPort"), socksPort},
+  };
+}
+
+void SettingsBackend::applyGlobalProxyAsync(bool enabled, const QString& mode, const QString& pacUrl,
+                                            const QString& httpHost, int httpPort,
+                                            const QString& httpsHost, int httpsPort,
+                                            const QString& socksHost, int socksPort,
+                                            std::function<void(bool ok, const QString& err)> cb) {
+  QString effMode = enabled ? mode.trimmed().toLower() : QStringLiteral("none");
+  if (effMode != QLatin1String("none") && effMode != QLatin1String("manual") && effMode != QLatin1String("auto")) {
+    effMode = QStringLiteral("none");
+  }
+  const QString cleanPac = pacUrl.trimmed();
+  if (effMode == QLatin1String("auto") && !cleanPac.isEmpty() && !NetworkBridge::isValidPacUrl(cleanPac)) {
+    if (cb) cb(false, QStringLiteral("Invalid PAC autoconfiguration URL"));
+    return;
+  }
+
+  const QString cHttpHost = httpHost.trimmed();
+  const QString cHttpsHost = httpsHost.trimmed();
+  const QString cSocksHost = socksHost.trimmed();
+  const int cHttpPort = std::clamp(httpPort, 0, 65535);
+  const int cHttpsPort = std::clamp(httpsPort, 0, 65535);
+  const int cSocksPort = std::clamp(socksPort, 0, 65535);
+
+  runAsync(
+      [effMode, cleanPac, cHttpHost, cHttpPort, cHttpsHost, cHttpsPort, cSocksHost, cSocksPort]() -> std::pair<bool, QString> {
+        if (!GSettingsBridge::isGioAvailable()) {
+          return {false, QStringLiteral("GSettings (GIO) is unavailable on this system")};
+        }
+
+        bool ok = GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy"), QStringLiteral("mode"), effMode);
+        if (ok && effMode == QLatin1String("auto")) {
+          ok = GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy"),
+                                         QStringLiteral("autoconfig-url"), cleanPac);
+        } else if (ok && effMode == QLatin1String("manual")) {
+          ok = GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("host"), cHttpHost) &&
+               GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("port"), cHttpPort) &&
+               GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("host"), cHttpsHost) &&
+               GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("port"), cHttpsPort) &&
+               GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("host"), cSocksHost) &&
+               GSettingsBridge::writeKey(QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("port"), cSocksPort);
+        }
+
+        return {ok, ok ? QString() : QStringLiteral("Failed to write system proxy settings")};
+      },
+      [cb = std::move(cb)](SettingsBackend*, const std::pair<bool, QString>& res) {
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+// Privacy & Cleanup
 
 } // namespace lerp::settings

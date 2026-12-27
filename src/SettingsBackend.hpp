@@ -225,6 +225,20 @@ public:
   bool removeAutostartEntry(const QString& filePath);
 
   // Network / VPN / Proxy / Hidden Wi-Fi
+  void connectHiddenWifiAsync(const QString& ssid, const QString& password,
+                              std::function<void(bool ok, const QString& err)> cb);
+  void importVpnFileAsync(const QString& type, const QString& filePath,
+                          std::function<void(bool ok, const QString& err)> cb);
+  void addWiredProfileAsync(const QString& name, const QString& ifname, const QVariantMap& details,
+                            std::function<void(bool ok, const QString& err)> cb);
+  QVariantMap globalProxyStatus() const;
+  void applyGlobalProxyAsync(bool enabled, const QString& mode, const QString& pacUrl,
+                             const QString& httpHost, int httpPort,
+                             const QString& httpsHost, int httpsPort,
+                             const QString& socksHost, int socksPort,
+                             std::function<void(bool ok, const QString& err)> cb);
+
+  // Privacy & Cleanup
 signals:
   void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
   void monitorsReady();
