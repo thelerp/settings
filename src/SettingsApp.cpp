@@ -148,7 +148,7 @@ private:
         {QStringLiteral("accessibility"), QStringLiteral("Accessibility"), QStringLiteral("System"), {}, false, IconId::Accessibility,
          QStringLiteral("vision contrast reduce motion transparency cursor mono audio zoom orca"), &buildAccessibilityPage},
         {QStringLiteral("general"), QStringLiteral("System"), QStringLiteral("System"), {}, false, IconId::Settings,
-         QStringLiteral("about hardware cpu gpu memory disk storage updates date time language ssh reset"), &buildSystemAboutPage},
+         QStringLiteral("about hardware cpu gpu memory disk storage updates lerp desktop release channel rollback doctor lerp-up date time language ssh reset"), &buildSystemAboutPage},
         {QStringLiteral("plugins"), QStringLiteral("Plugins"), QStringLiteral("System"), {}, false, IconId::Plugins,
          QStringLiteral("extensions addons modules reload widgets"), &buildPluginsPage},
 

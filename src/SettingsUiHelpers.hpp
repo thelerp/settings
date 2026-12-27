@@ -335,6 +335,17 @@ inline Card* makeStatusCard(FlexItem* parent, IconId icon, const QString& title,
   return makeContentCard(parent, sp);
 }
 
+inline void relayoutAncestors(QQuickItem* item) {
+  if (!item) return;
+  if (auto* fl = qobject_cast<FlexItem*>(item)) fl->markLayoutDirty();
+  for (QQuickItem* p = item->parentItem(); p != nullptr; p = p->parentItem()) {
+    if (auto* fl = qobject_cast<FlexItem*>(p)) fl->markLayoutDirty();
+  }
+  if (auto* win = qobject_cast<Window*>(item->window())) {
+    win->relayoutIfDirty(false);
+  }
+}
+
 // Deduplicated Spinner + Action Button cluster with proper parent FlexItem relayout on toggle.
 struct SpinnerActionHandle {
   QPointer<FlexItem> container;
@@ -351,15 +362,7 @@ struct SpinnerActionHandle {
       spinner->setVisible(busy);
       spinner->setSpinning(busy);
     }
-    if (container) {
-      container->markLayoutDirty();
-      for (QQuickItem* p = container->parentItem(); p != nullptr; p = p->parentItem()) {
-        if (auto* fl = qobject_cast<FlexItem*>(p)) fl->markLayoutDirty();
-      }
-      if (auto* win = qobject_cast<Window*>(container->window())) {
-        win->relayoutIfDirty(false);
-      }
-    }
+    relayoutAncestors(container);
   }
 };
 

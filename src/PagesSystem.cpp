@@ -1,5 +1,6 @@
 #include "SettingsPages.hpp"
 #include "SettingsUiHelpers.hpp"
+#include "LerpReleaseManager.hpp"
 
 #include "A11yBridge.h"
 #include "AccountsBridge.h"
@@ -344,6 +345,375 @@ void buildAccessibilityPage(FlexItem* root, PageContext& ctx) {
   a11y->refreshSpeechStatus();
 }
 
+namespace {
+
+constexpr qreal kHealthReportHeight = 240.0;
+constexpr qreal kHealthReportDialogWidth = 500.0;
+
+void buildLerpDesktopSection(FlexItem* root, PageContext& ctx) {
+  auto* rel = ctx.backend->lerpRelease();
+  auto* lerpGroup = makeGroup(root, QStringLiteral("Lerp Desktop"));
+
+  Label* releaseValLbl = nullptr;
+  auto* releaseRow = lerp::kit::ui::ActionRow(QStringLiteral("Installed release"))
+                         .icon(IconId::Layers, ColorRole::TextMuted)
+                         .suffix(lerp::kit::ui::Text(QStringLiteral("—"))
+                                     .fontSize(Tokens::Type::BodySm)
+                                     .color(ColorRole::TextSecondary)
+                                     .align(TextAlign::End)
+                                     .elide(TextElide::Left)
+                                     .ref(releaseValLbl))
+                         .get();
+  lerpGroup->addRow(releaseRow);
+
+  auto lerpUpdAction = makeSpinnerAction(QStringLiteral("Update Now"));
+  auto* lerpUpdRow = addActionRow(lerpGroup, QStringLiteral("Updates"),
+                                  QStringLiteral("Check for and install system releases"),
+                                  lerpUpdAction.container, IconId::Download);
+
+  auto rollbackAction = makeSpinnerAction(QStringLiteral("Roll Back"));
+  auto* rollbackRow = addActionRow(lerpGroup, QStringLiteral("Previous release"),
+                                   QStringLiteral("No previous release available"),
+                                   rollbackAction.container, IconId::History);
+
+  auto doctorPill = lerp::kit::makeBadge(QStringLiteral("Healthy"), ColorRole::SurfaceHigh,
+                                         ColorRole::Success, Tokens::Radius::Pill);
+  doctorPill.root->setPadding(Tokens::Space::Xs, Tokens::Space::Md);
+  doctorPill.label->setFontSize(Tokens::Type::Label);
+  doctorPill.root->setVisibleInLayout(false);
+
+  auto* doctorDetailsBtn = makeActionButton(QStringLiteral("Details…"), ButtonVariant::Utility, {});
+  doctorDetailsBtn->setVisibleInLayout(false);
+
+  auto doctorAction = makeSpinnerAction(QStringLiteral("Run Check"));
+  auto* doctorSuffix = lerp::kit::ui::HStack()
+                           .align(FlexAlign::Center)
+                           .spacing(Tokens::Space::Sm)
+                           .children(lerp::kit::ui::Child(doctorPill.root, 0.0),
+                                     lerp::kit::ui::Child(doctorDetailsBtn, 0.0),
+                                     lerp::kit::ui::Child(doctorAction.container, 0.0))
+                           .get();
+  auto* doctorRow = addActionRow(lerpGroup, QStringLiteral("Health check"),
+                                 QStringLiteral("Verify runtime integrity, portals, and session setup"),
+                                 doctorSuffix, IconId::Shield);
+
+  auto* lerpNotice = lerp::kit::ui::InlineMessage()
+                         .tone(MessageTone::Info)
+                         .dismissible(true)
+                         .also([](InlineMessage* m) {
+                           m->relayout(true);
+                           m->setRevealed(false);
+                         })
+                         .get();
+  root->addChild(lerpNotice, 0.0);
+
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<LerpReleaseManager> safeRel(rel);
+  QPointer<ActionRow> safeReleaseRow(releaseRow);
+  QPointer<Label> safeReleaseVal(releaseValLbl);
+  QPointer<ActionRow> safeLerpUpdRow(lerpUpdRow);
+  QPointer<ActionRow> safeRollbackRow(rollbackRow);
+  QPointer<ActionRow> safeDoctorRow(doctorRow);
+  QPointer<FlexItem> safeDoctorPillRoot(doctorPill.root);
+  QPointer<Label> safeDoctorPillLbl(doctorPill.label);
+  QPointer<Button> safeDoctorDetailsBtn(doctorDetailsBtn);
+  QPointer<FlexItem> safeDoctorSuffix(doctorSuffix);
+  QPointer<InlineMessage> safeLerpNotice(lerpNotice);
+
+  auto showDoctorDetails = [safeWin, safeRel]() {
+    if (!safeWin || !safeRel) return;
+    const auto& maybeRep = safeRel->lastDoctorReport();
+    if (!maybeRep) return;
+    const DoctorReport& rep = *maybeRep;
+
+    ScrollView* scroll = nullptr;
+    auto* frame = lerp::kit::ui::Box()
+                      .bg(ColorRole::Surface, Tokens::Radius::Md)
+                      .fixedHeight(kHealthReportHeight)
+                      .children(lerp::kit::ui::ScrollView()
+                                    .contentPadding(Tokens::Space::Md)
+                                    .contentSpacing(Tokens::Space::Sm)
+                                    .ref(scroll)
+                                    .grow(1.0))
+                      .get();
+    FlexItem* list = scroll->content();
+
+    if (!rep.checks.empty()) {
+      for (const DoctorCheckItem& item : rep.checks) {
+        QString badgeText;
+        ColorRole badgeFg = ColorRole::Success;
+        switch (item.status) {
+          case DoctorCheckStatus::Pass:
+            badgeText = QStringLiteral("PASS");
+            badgeFg = ColorRole::Success;
+            break;
+          case DoctorCheckStatus::Warn:
+            badgeText = QStringLiteral("WARN");
+            badgeFg = ColorRole::Warning;
+            break;
+          case DoctorCheckStatus::Fail:
+            badgeText = QStringLiteral("FAIL");
+            badgeFg = ColorRole::Danger;
+            break;
+        }
+        auto tagBadge = lerp::kit::makeBadge(badgeText, ColorRole::SurfaceHigh, badgeFg,
+                                             Tokens::Radius::Pill);
+        tagBadge.root->setPadding(Tokens::Space::Xxs, Tokens::Space::Sm);
+        tagBadge.label->setFontSize(Tokens::Type::Caption);
+
+        auto* rowBox =
+            lerp::kit::ui::HStack()
+                .align(FlexAlign::Start)
+                .spacing(Tokens::Space::Sm)
+                .children(
+                    lerp::kit::ui::Child(tagBadge.root, 0.0),
+                    lerp::kit::ui::VStack()
+                        .spacing(Tokens::Space::Xxs)
+                        .children(
+                            lerp::kit::ui::Text(item.name)
+                                .font(Tokens::Type::BodySm, QFont::Medium)
+                                .color(ColorRole::Text)
+                                .wrap(true),
+                            lerp::kit::ui::When(!item.detail.isEmpty(), [&]() {
+                              return lerp::kit::ui::Text(item.detail)
+                                  .fontSize(Tokens::Type::Caption)
+                                  .color(ColorRole::TextMuted)
+                                  .wrap(true);
+                            }))
+                        .grow(1.0))
+                .get();
+        list->addChild(rowBox, 0.0);
+      }
+    } else {
+      auto* rawLbl = lerp::kit::ui::Text(
+                         rep.rawOutput.isEmpty() ? rep.summaryLine : rep.rawOutput)
+                         .fontSize(Tokens::Type::BodySm)
+                         .color(ColorRole::TextSecondary)
+                         .wrap(true)
+                         .get();
+      list->addChild(rawLbl, 0.0);
+    }
+
+    const IconId dlgIcon = rep.status == DoctorStatus::Broken
+                               ? IconId::XCircle
+                               : (rep.status == DoctorStatus::Degraded ? IconId::Info
+                                                                       : IconId::CircleCheck);
+    showAlertDialog(safeWin, {
+        .icon = dlgIcon,
+        .heading = QStringLiteral("System Health Report"),
+        .body = rep.summaryLine,
+        .extraChild = frame,
+        .responses = {
+            {QStringLiteral("close"), QStringLiteral("Close"), RowTone::Default, true},
+        },
+        .width = kHealthReportDialogWidth,
+        .onResponse = {},
+    });
+  };
+
+  doctorDetailsBtn->setOnClick(showDoctorDetails);
+
+  auto syncLerpUi = [safeRel, safeReleaseRow, safeReleaseVal, safeLerpUpdRow, safeRollbackRow,
+                     safeDoctorRow, safeDoctorPillRoot, safeDoctorPillLbl, safeDoctorDetailsBtn,
+                     safeDoctorSuffix, lerpUpdAction, rollbackAction, doctorAction]() {
+    if (!safeRel || !safeReleaseRow || !safeReleaseVal || !safeLerpUpdRow || !safeRollbackRow ||
+        !safeDoctorRow) {
+      return;
+    }
+    const LerpReleaseInfo& ri = safeRel->info();
+    const bool mutating = safeRel->isMutating();
+
+    if (ri.hasLedger) {
+      safeReleaseVal->setText(QStringLiteral("%1 · %2").arg(ri.version, ri.channel));
+      safeReleaseRow->setSubtitle(
+          ri.currentTargetLabel.isEmpty()
+              ? QStringLiteral("Prefix: %1").arg(ri.prefix)
+              : QStringLiteral("Active: %1").arg(ri.currentTargetLabel));
+    } else if (ri.hasCurrentLink) {
+      safeReleaseVal->setText(QStringLiteral("Development build"));
+      safeReleaseRow->setSubtitle(
+          ri.currentTargetLabel.isEmpty()
+              ? QStringLiteral("%1/current").arg(ri.prefix)
+              : QStringLiteral("%1/current → %2").arg(ri.prefix, ri.currentTargetLabel));
+    } else {
+      safeReleaseVal->setText(QStringLiteral("Not managed"));
+      safeReleaseRow->setSubtitle(QStringLiteral("No managed system release detected"));
+    }
+
+    lerpUpdAction.setBusy(safeRel->isUpdateRunning(), QStringLiteral("Updating…"),
+                          QStringLiteral("Update Now"));
+    if (safeRel->isUpdateRunning()) {
+      safeLerpUpdRow->setSubtitle(QStringLiteral("Checking for and downloading updates…"));
+    } else {
+      if (lerpUpdAction.button) {
+        lerpUpdAction.button->setEnabled(ri.hasLedger && ri.hasLerpUp() && !mutating);
+      }
+      if (!ri.hasLerpUp()) {
+        safeLerpUpdRow->setSubtitle(QStringLiteral("Release updater not installed"));
+      } else if (!ri.hasLedger) {
+        safeLerpUpdRow->setSubtitle(QStringLiteral("Available only on managed installations"));
+      } else if (const auto& out = safeRel->lastUpdateOutcome()) {
+        safeLerpUpdRow->setSubtitle(out->headline);
+      } else {
+        safeLerpUpdRow->setSubtitle(QStringLiteral("Check for and install system releases"));
+      }
+    }
+
+    rollbackAction.setBusy(safeRel->isRollbackRunning(), QStringLiteral("Rolling back…"),
+                           QStringLiteral("Roll Back"));
+    if (safeRel->isRollbackRunning()) {
+      safeRollbackRow->setEnabled(true);
+      safeRollbackRow->setSubtitle(
+          ri.previousTargetLabel.isEmpty()
+              ? QStringLiteral("Rolling back to previous release…")
+              : QStringLiteral("Rolling back to %1…").arg(ri.previousTargetLabel));
+    } else if (ri.hasLedger && ri.rollbackAvailable) {
+      safeRollbackRow->setEnabled(true);
+      if (rollbackAction.button) rollbackAction.button->setEnabled(ri.hasLerpUp() && !mutating);
+      if (const auto& out = safeRel->lastRollbackOutcome()) {
+        safeRollbackRow->setSubtitle(out->headline);
+      } else if (ri.hasLerpUp()) {
+        safeRollbackRow->setSubtitle(QStringLiteral("Roll back to %1").arg(ri.previousTargetLabel));
+      } else {
+        safeRollbackRow->setSubtitle(
+            QStringLiteral("Roll back to %1 · Release updater not installed")
+                .arg(ri.previousTargetLabel));
+      }
+    } else {
+      safeRollbackRow->setEnabled(false);
+      if (rollbackAction.button) rollbackAction.button->setEnabled(false);
+      if (const auto& out = safeRel->lastRollbackOutcome()) {
+        safeRollbackRow->setSubtitle(out->headline);
+      } else {
+        safeRollbackRow->setSubtitle(QStringLiteral("No previous release available"));
+      }
+    }
+
+    doctorAction.setBusy(safeRel->isDoctorRunning(), QStringLiteral("Checking…"),
+                         QStringLiteral("Run Check"));
+    if (safeRel->isDoctorRunning()) {
+      safeDoctorRow->setSubtitle(QStringLiteral("Checking system health…"));
+      if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(false);
+      if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(false);
+    } else {
+      if (doctorAction.button) doctorAction.button->setEnabled(ri.hasLerpUp());
+      if (!ri.hasLerpUp()) {
+        safeDoctorRow->setSubtitle(QStringLiteral("Release updater not installed"));
+        if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(false);
+        if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(false);
+      } else if (const auto& maybeRep = safeRel->lastDoctorReport()) {
+        const DoctorReport& rep = *maybeRep;
+        QString pillText;
+        ColorRole pillColor = ColorRole::TextMuted;
+        switch (rep.status) {
+          case DoctorStatus::Healthy:
+            pillText = QStringLiteral("Healthy");
+            pillColor = ColorRole::Success;
+            break;
+          case DoctorStatus::Degraded:
+            pillText = QStringLiteral("Degraded");
+            pillColor = ColorRole::Warning;
+            break;
+          case DoctorStatus::Broken:
+            pillText = QStringLiteral("Broken");
+            pillColor = ColorRole::Danger;
+            break;
+          case DoctorStatus::Unknown:
+            pillText = QStringLiteral("Unknown");
+            pillColor = ColorRole::TextMuted;
+            break;
+        }
+        if (safeDoctorPillLbl) {
+          safeDoctorPillLbl->setText(pillText);
+          safeDoctorPillLbl->setColorRole(pillColor);
+        }
+        if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(true);
+        if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(rep.hasIssues());
+
+        if (rep.passCount > 0 || rep.warnCount > 0 || rep.failCount > 0) {
+          QStringList parts;
+          parts << QStringLiteral("%1 passed").arg(rep.passCount);
+          if (rep.warnCount > 0) {
+            parts << QStringLiteral("%1 warning%2")
+                         .arg(rep.warnCount)
+                         .arg(rep.warnCount == 1 ? QString() : QStringLiteral("s"));
+          }
+          if (rep.failCount > 0) {
+            parts << QStringLiteral("%1 failed").arg(rep.failCount);
+          }
+          safeDoctorRow->setSubtitle(parts.join(QStringLiteral(", ")));
+        } else {
+          safeDoctorRow->setSubtitle(rep.summaryLine);
+        }
+      } else {
+        safeDoctorRow->setSubtitle(
+            QStringLiteral("Verify runtime integrity, portals, and session setup"));
+        if (safeDoctorPillRoot) safeDoctorPillRoot->setVisibleInLayout(false);
+        if (safeDoctorDetailsBtn) safeDoctorDetailsBtn->setVisibleInLayout(false);
+      }
+    }
+    relayoutAncestors(safeDoctorSuffix);
+  };
+
+  lerpUpdAction.button->setOnClick([safeRel]() {
+    if (safeRel) safeRel->startUpdate();
+  });
+
+  rollbackAction.button->setOnClick([safeWin, safeRel]() {
+    if (!safeWin || !safeRel || safeRel->isMutating()) return;
+    const QString target = safeRel->info().previousTargetLabel;
+    showAlertDialog(safeWin, {
+        .icon = IconId::History,
+        .heading = QStringLiteral("Roll Back System?"),
+        .body = target.isEmpty()
+                    ? QStringLiteral("Switch back to the previous release. Log out or reboot after rollback to apply.")
+                    : QStringLiteral("Switch the active release back to %1. Log out or reboot after rollback to apply.")
+                          .arg(target),
+        .responses = {
+            {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
+            {QStringLiteral("rollback"), QStringLiteral("Roll Back"), RowTone::Destructive, true},
+        },
+        .onResponse = [safeRel](const QString& id) {
+          if (id == QLatin1String("rollback") && safeRel) safeRel->startRollback();
+        },
+    });
+  });
+
+  doctorAction.button->setOnClick([safeRel]() {
+    if (safeRel) safeRel->startDoctor();
+  });
+
+  auto showNotice = [safeLerpNotice, toast = ctx.showToast](bool ok, const QString& title,
+                                                            const QString& msg) {
+    if (safeLerpNotice) {
+      safeLerpNotice->setTone(ok ? MessageTone::Positive : MessageTone::Danger);
+      safeLerpNotice->setTitle(title);
+      safeLerpNotice->setText(msg);
+      safeLerpNotice->setRevealed(true);
+      relayoutAncestors(safeLerpNotice);
+    }
+    if (toast) toast(msg);
+  };
+
+  QObject::connect(rel, &LerpReleaseManager::stateChanged, ctx.pageScope, syncLerpUi);
+  QObject::connect(rel, &LerpReleaseManager::updateFinished, ctx.pageScope,
+                   [showNotice](bool ok, const QString& msg) {
+                     showNotice(ok, ok ? QStringLiteral("System Updated")
+                                       : QStringLiteral("Update Failed"),
+                                msg);
+                   });
+  QObject::connect(rel, &LerpReleaseManager::rollbackFinished, ctx.pageScope,
+                   [showNotice](bool ok, const QString& msg) {
+                     showNotice(ok, ok ? QStringLiteral("Rollback Complete")
+                                       : QStringLiteral("Rollback Failed"),
+                                msg);
+                   });
+
+  rel->refreshInfo();
+}
+
+} // namespace
+
 // System / About Page
 void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
@@ -436,6 +806,8 @@ void buildSystemAboutPage(FlexItem* root, PageContext& ctx) {
   });
   auto* osRowVal = addValueRow(swGroup, QStringLiteral("Operating System"), QStringLiteral("Linux"));
   auto* compVal = addValueRow(swGroup, QStringLiteral("Compositor & Shell"), QStringLiteral("Hyprlerp · Lerp Shell"));
+
+  buildLerpDesktopSection(root, ctx);
 
   // Date, Time & Language
   auto* sysGroup = makeGroup(root, QStringLiteral("Date, Time & Language"));
