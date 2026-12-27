@@ -1665,5 +1665,79 @@ void buildNotificationsPage(FlexItem* root, PageContext& ctx) {
 }
 
 // Color Management Page
+void buildColorPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  auto refreshAct = makeSpinnerAction(QStringLiteral("Refresh"));
+  auto* devGroup = makeGroup(root, QStringLiteral("Color Devices"), refreshAct.container,
+                             QStringLiteral("Color-managed displays, printers, and imaging devices"));
+  addLoadingRow(devGroup, QStringLiteral("Scanning color-managed devices…"));
+
+  auto* emptyStatus = lerp::kit::ui::StatusPage(QStringLiteral("No color-managed devices found"))
+                          .compact(true)
+                          .icon(IconId::Palette, ColorRole::TextMuted)
+                          .description(QStringLiteral(
+                              "Ensure the colord service is running and a supported display or device is attached."))
+                          .get();
+  auto* emptyCard = makeContentCard(root, emptyStatus);
+  emptyCard->setVisibleInLayout(false);
+
+  QPointer<PreferencesGroup> safeDevGroup(devGroup);
+  QPointer<Card> safeEmptyCard(emptyCard);
+
+  auto loadDevices = std::make_shared<std::function<void()>>();
+  *loadDevices = [be, safeScope, safeDevGroup, safeEmptyCard, refreshAct, toast = ctx.showToast]() {
+    refreshAct.setBusy(true, QStringLiteral("Scanning…"), QStringLiteral("Refresh"));
+    be->refreshColorDevicesAsync(
+        [be, safeScope, safeDevGroup, safeEmptyCard, refreshAct, toast](
+            const std::vector<ColorDeviceInfo>& devices) {
+          if (!safeScope || !safeDevGroup || !safeEmptyCard) return;
+          refreshAct.setBusy(false, QStringLiteral("Scanning…"), QStringLiteral("Refresh"));
+          safeDevGroup->clearRows();
+
+          if (devices.empty()) {
+            safeDevGroup->setVisibleInLayout(false);
+            safeEmptyCard->setVisibleInLayout(true);
+            relayoutAncestors(safeEmptyCard);
+            return;
+          }
+
+          safeEmptyCard->setVisibleInLayout(false);
+          safeDevGroup->setVisibleInLayout(true);
+
+          for (const auto& dev : devices) {
+            const QString title = dev.model.isEmpty() ? dev.id : dev.model;
+            const QString kindLabel = formatColorKind(dev.kind);
+            const QString profileLabel = dev.activeProfile.isEmpty()
+                ? QStringLiteral("No active ICC profile")
+                : dev.activeProfile;
+            const QString subtitle = QStringLiteral("%1 · %2").arg(kindLabel, profileLabel);
+
+            auto* row = addSwitchRow(safeDevGroup, title, subtitle, dev.enabled, {}, iconForColorKind(dev.kind));
+            QPointer<SwitchRow> safeRow(row);
+            const QString devId = dev.id;
+            row->setOnToggled([be, safeScope, safeRow, devId, toast](bool on) {
+              be->setColorDeviceEnabledAsync(devId, on, [safeScope, safeRow, on, toast](bool ok) {
+                if (!safeScope) return;
+                if (!ok) {
+                  if (safeRow) safeRow->setChecked(!on);
+                  if (toast) toast(QStringLiteral("Failed to update color management state"));
+                }
+              });
+            });
+          }
+
+          relayoutAncestors(safeDevGroup);
+        });
+  };
+
+  if (refreshAct.button) {
+    refreshAct.button->setOnClick([loadDevices]() { (*loadDevices)(); });
+  }
+  emptyStatus->setPrimaryAction(QStringLiteral("Refresh"), [loadDevices]() { (*loadDevices)(); });
+
+  (*loadDevices)();
+}
 
 } // namespace lerp::settings
