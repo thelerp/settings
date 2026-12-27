@@ -524,7 +524,31 @@ void buildKeyboardPage(FlexItem* root, PageContext& ctx) {
 
 // Mouse Page
 void buildMousePage(FlexItem* root, PageContext& ctx) {
-  auto& inp = ctx.backend->settings().input();
+  auto* be = ctx.backend;
+  auto& inp = be->settings().input();
+  QPointer<SettingsBackend> safeBe(be);
+
+  auto* generalGroup = makeGroup(root, QStringLiteral("General"));
+  ToggleGroup* primaryBtnToggle = nullptr;
+  primaryBtnToggle = lerp::kit::ui::ToggleGroup()
+                         .options({QStringLiteral("Left"), QStringLiteral("Right")})
+                         .selectedIndex(inp.mouseLeftHanded.get() ? 1 : 0)
+                         .onChanged([safeBe](const std::vector<int>& indices) {
+                           auto* rawBe = safeBe.data();
+                           if (!rawBe) return;
+                           const bool rightPrimary = !indices.empty() && indices.front() == 1;
+                           rawBe->settings().input().mouseLeftHanded.set(rightPrimary);
+                         })
+                         .ref(primaryBtnToggle)
+                         .get();
+  QPointer<ToggleGroup> safePrimaryToggle(primaryBtnToggle);
+  inp.mouseLeftHanded.observe(ctx.pageScope, [safePrimaryToggle](bool leftHanded) {
+    if (safePrimaryToggle) safePrimaryToggle->setSelectedIndex(leftHanded ? 1 : 0, true);
+  }, false);
+  addActionRow(generalGroup, QStringLiteral("Primary Button"),
+               QStringLiteral("Choose which mouse button performs primary clicks"),
+               primaryBtnToggle, IconId::Mouse);
+
   auto* g1 = makeGroup(root, QStringLiteral("Pointer"));
   g1->addRow(
       lerp::kit::ui::SliderRow(QStringLiteral("Tracking speed"))
@@ -533,7 +557,7 @@ void buildMousePage(FlexItem* root, PageContext& ctx) {
           .range(-1.0, 1.0)
           .step(0.1)
           .decimals(1)
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDebounced(inp.mouseSens, ctx.pageScope))
           .get());
   g1->addRow(
@@ -541,6 +565,122 @@ void buildMousePage(FlexItem* root, PageContext& ctx) {
           .subtitle(QStringLiteral("Content tracks finger and wheel direction"))
           .bindChecked(SettingsCore::bind(inp.mouseNatural, ctx.pageScope))
           .get());
+
+  auto* accelRow = addSwitchRow(
+      g1, QStringLiteral("Mouse Acceleration"),
+      QStringLiteral("Disable for raw 1:1 pointer motion"),
+      inp.mouseAccelProfile.get().compare(QLatin1String("adaptive"), Qt::CaseInsensitive) == 0,
+      [safeBe](bool on) {
+        auto* rawBe = safeBe.data();
+        if (!rawBe) return;
+        rawBe->settings().input().mouseAccelProfile.set(on ? QStringLiteral("adaptive") : QStringLiteral("flat"));
+      });
+  QPointer<SwitchRow> safeAccelRow(accelRow);
+  inp.mouseAccelProfile.observe(ctx.pageScope, [safeAccelRow](const QString& profile) {
+    if (safeAccelRow) {
+      safeAccelRow->setChecked(profile.compare(QLatin1String("adaptive"), Qt::CaseInsensitive) == 0);
+    }
+  }, false);
+
+  g1->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Activate Windows on Hover"))
+          .subtitle(QStringLiteral("Focus windows automatically when the pointer moves over them"))
+          .bindChecked(SettingsCore::bind(inp.followMouse, ctx.pageScope))
+          .get());
+
+  auto* testGroup = makeGroup(root, QStringLiteral("Test Settings"));
+
+  struct ClickTestState {
+    QElapsedTimer timer;
+    int singleClicks = 0;
+    int doubleClicks = 0;
+  };
+  auto clickState = std::make_shared<ClickTestState>();
+  auto scrollStep = std::make_shared<int>(0);
+
+  Label* clickResultLbl = nullptr;
+  auto* clickTestBtn = makeActionButton(QStringLiteral("Click or Double-Click"), ButtonVariant::Utility, {},
+                                        Tokens::ControlSize::Md);
+  auto* clickTestRow = lerp::kit::ui::HStack()
+                           .padding(Tokens::Space::Md, Tokens::Space::Lg)
+                           .spacing(Tokens::Space::Md)
+                           .align(FlexAlign::Center)
+                           .children(
+                               lerp::kit::ui::Child(clickTestBtn, 0.0),
+                               lerp::kit::ui::Text(QStringLiteral("Single clicks: 0 · Double clicks: 0"))
+                                   .fontSize(Tokens::Type::BodySm)
+                                   .color(ColorRole::TextSecondary)
+                                   .ref(clickResultLbl)
+                                   .grow(1.0))
+                           .get();
+
+  QPointer<Label> safeClickLbl(clickResultLbl);
+  clickTestBtn->setOnClick([clickState, safeClickLbl]() {
+    constexpr qint64 kDoubleClickMs = 400;
+    if (clickState->timer.isValid() && clickState->timer.elapsed() <= kDoubleClickMs) {
+      ++clickState->doubleClicks;
+      clickState->timer.invalidate();
+      if (safeClickLbl) {
+        safeClickLbl->setText(QStringLiteral("Double click · Single: %1 · Double: %2")
+                                  .arg(clickState->singleClicks)
+                                  .arg(clickState->doubleClicks));
+      }
+    } else {
+      ++clickState->singleClicks;
+      clickState->timer.restart();
+      if (safeClickLbl) {
+        safeClickLbl->setText(QStringLiteral("Single click · Single: %1 · Double: %2")
+                                  .arg(clickState->singleClicks)
+                                  .arg(clickState->doubleClicks));
+      }
+    }
+  });
+
+  Label* scrollResultLbl = nullptr;
+  InteractiveArea* scrollHit = nullptr;
+  auto* scrollSurface = lerp::kit::ui::ZStack()
+                            .fixedHeight(Tokens::ControlSize::HeroBtn + Tokens::Space::Xxl)
+                            .children(
+                                lerp::kit::ui::HStack()
+                                    .bg(ColorRole::SurfaceHigh, Tokens::Radius::Md)
+                                    .align(FlexAlign::Center)
+                                    .justify(FlexJustify::Center)
+                                    .spacing(Tokens::Space::Sm)
+                                    .padding(Tokens::Space::None, Tokens::Space::Md)
+                                    .children(
+                                        lerp::kit::ui::Icon(IconId::ArrowUpDown)
+                                            .iconSize(Tokens::Type::TitleSm)
+                                            .color(ColorRole::TextMuted),
+                                        lerp::kit::ui::Text(QStringLiteral("Scroll over this area to test direction"))
+                                            .fontSize(Tokens::Type::BodySm)
+                                            .color(ColorRole::TextSecondary)
+                                            .ref(scrollResultLbl)),
+                                lerp::kit::ui::HitArea().ref(scrollHit))
+                            .get();
+
+  QPointer<Label> safeScrollLbl(scrollResultLbl);
+  if (scrollHit) {
+    scrollHit->onWheel = [scrollStep, safeScrollLbl](int deltaY) {
+      if (!safeScrollLbl || deltaY == 0) return;
+      *scrollStep += (deltaY > 0 ? 1 : -1);
+      const QString dir = deltaY > 0 ? QStringLiteral("Up") : QStringLiteral("Down");
+      safeScrollLbl->setText(QStringLiteral("Scrolled %1 · Position %2").arg(dir).arg(*scrollStep));
+    };
+  }
+
+  auto* scrollRowWrap = lerp::kit::ui::VStack()
+                            .padding(Tokens::Space::Md, Tokens::Space::Lg)
+                            .children(lerp::kit::ui::Child(scrollSurface, 0.0))
+                            .get();
+
+  auto* testExpander = lerp::kit::ui::ExpanderRow(QStringLiteral("Test Your Settings"))
+                           .subtitle(QStringLiteral("Try primary button clicks, double-clicking, and scrolling"))
+                           .icon(IconId::Mouse, ColorRole::TextMuted)
+                           .expanded(true)
+                           .rows(lerp::kit::ui::Child(clickTestRow, 0.0),
+                                 lerp::kit::ui::Child(scrollRowWrap, 0.0))
+                           .get();
+  testGroup->addRow(testExpander);
 }
 
 // Trackpad Page
@@ -581,7 +721,7 @@ void buildTrackpadPage(FlexItem* root, PageContext& ctx) {
           .step(0.1)
           .decimals(1)
           .unitSuffix(QStringLiteral("×"))
-          .sliderWidth(182.0)
+          .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDebounced(inp.tpScroll, ctx.pageScope))
           .get());
   g2->addRow(
