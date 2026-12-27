@@ -7,6 +7,9 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
@@ -1068,22 +1071,249 @@ void buildWallpaperPage(FlexItem* root, PageContext& ctx) {
 void buildDockPage(FlexItem* root, PageContext& ctx) {
   auto& s = ctx.backend->settings();
   auto& dock = s.dock();
-  auto* g1 = makeGroup(root, QStringLiteral("Dock Appearance"));
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Show Dock"))
-          .subtitle(QStringLiteral("Display the application dock along the bottom edge"))
-          .icon(IconId::Dock, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(dock.dockEnabled, ctx.pageScope))
-          .get());
-  g1->addRow(
-      lerp::kit::ui::SliderRow(QStringLiteral("Icon size"))
-          .range(32, 84)
-          .step(2)
-          .decimals(0)
-          .unitSuffix(QStringLiteral(" px"))
-          .sliderWidth(kNativeSliderWidth)
-          .bindValue(SettingsCore::bindDoubleDebounced(dock.iconSize, ctx.pageScope))
-          .get());
+
+  // Desktop Layout Presets & Live Panel Configuration (driven by lerp-shell PanelLayoutStore)
+  auto* gPresets = makeGroup(
+      root, QStringLiteral("Desktop Layout Presets"), nullptr,
+      QStringLiteral("Switch between saved desktop layouts without restarting the shell."));
+  gPresets->setVisible(false);
+  auto* gPanels = makeGroup(
+      root, QStringLiteral("Active Panels"), nullptr,
+      QStringLiteral("Configure panel position, visibility, floating style, and thickness live."));
+
+  auto refreshLayout = std::make_shared<std::function<void()>>();
+  std::weak_ptr<std::function<void()>> weakRefresh = refreshLayout;
+  QPointer<PreferencesGroup> presetsPtr(gPresets);
+  QPointer<PreferencesGroup> panelsPtr(gPanels);
+  QPointer<QObject> scopePtr(ctx.pageScope);
+  SettingsBackend* backend = ctx.backend;
+
+  auto triggerRefresh = [weakRefresh]() {
+    if (auto fn = weakRefresh.lock()) (*fn)();
+  };
+
+  auto patchPanel = [scopePtr, backend, triggerRefresh](const QString& pid, const QString& key, const QString& val,
+                                                        bool refreshAfter = true) {
+    if (!scopePtr) return;
+    SettingsBackend::shellIpcAsync(
+        scopePtr.data(),
+        {QStringLiteral("panel"), QStringLiteral("set"), pid, key, val},
+        [scopePtr, backend, triggerRefresh, refreshAfter](ShellIpcStatus setSt, const QString&) {
+          if (!scopePtr) return;
+          if (setSt == ShellIpcStatus::Ok) {
+            if (refreshAfter) triggerRefresh();
+          } else {
+            emit backend->toastMessage(QStringLiteral("Could not update panel configuration"));
+          }
+        });
+  };
+
+  *refreshLayout = [presetsPtr, panelsPtr, scopePtr, backend, triggerRefresh, patchPanel]() {
+    if (!scopePtr || !presetsPtr || !panelsPtr) return;
+
+    SettingsBackend::shellIpcAsync(
+        scopePtr.data(), {QStringLiteral("preset"), QStringLiteral("list")},
+        [presetsPtr, scopePtr, backend, triggerRefresh](ShellIpcStatus st, const QString& data) {
+          if (!scopePtr || !presetsPtr) return;
+          presetsPtr->clearRows();
+          if (st != ShellIpcStatus::Ok) {
+            presetsPtr->setVisible(false);
+            return;
+          }
+          const QJsonArray arr = QJsonDocument::fromJson(data.toUtf8()).array();
+          presetsPtr->setVisible(arr.size() > 1);
+          if (arr.size() <= 1) return;
+
+          for (const QJsonValue& val : arr) {
+            const QJsonObject obj = val.toObject();
+            const QString id = obj.value(QStringLiteral("id")).toString();
+            const QString name = obj.value(QStringLiteral("name")).toString(id);
+            const QString desc = obj.value(QStringLiteral("description")).toString();
+            const bool active = obj.value(QStringLiteral("active")).toBool();
+
+            auto* btn = lerp::kit::ui::Button(active ? QStringLiteral("Active") : QStringLiteral("Apply"))
+                            .variant(active ? ButtonVariant::Primary : ButtonVariant::Secondary)
+                            .enabled(!active)
+                            .onClick([scopePtr, backend, id, name, triggerRefresh]() {
+                              if (!scopePtr) return;
+                              SettingsBackend::shellIpcAsync(
+                                  scopePtr.data(), {QStringLiteral("preset"), QStringLiteral("apply"), id},
+                                  [scopePtr, backend, name, triggerRefresh](ShellIpcStatus applySt, const QString&) {
+                                    if (!scopePtr) return;
+                                    if (applySt == ShellIpcStatus::Ok) {
+                                      emit backend->toastMessage(QStringLiteral("Applied %1 layout").arg(name));
+                                      triggerRefresh();
+                                    } else {
+                                      emit backend->toastMessage(QStringLiteral("Failed to apply layout preset"));
+                                    }
+                                  });
+                            })
+                            .get();
+
+            presetsPtr->addRow(
+                lerp::kit::ui::ActionRow(name)
+                    .subtitle(desc)
+                    .icon(IconId::Grid, active ? ColorRole::Accent : ColorRole::TextMuted)
+                    .suffix(btn)
+                    .get());
+          }
+        });
+
+    SettingsBackend::shellIpcAsync(
+        scopePtr.data(), {QStringLiteral("panel"), QStringLiteral("list")},
+        [panelsPtr, scopePtr, backend, triggerRefresh, patchPanel](ShellIpcStatus st, const QString& data) {
+          if (!scopePtr || !panelsPtr) return;
+          panelsPtr->clearRows();
+          if (st != ShellIpcStatus::Ok) {
+            panelsPtr->addRow(
+                lerp::kit::ui::ActionRow(QStringLiteral("Shell layout service unavailable"))
+                    .subtitle(QStringLiteral("Start lerp-shell to configure panels live"))
+                    .get());
+            return;
+          }
+
+          const QJsonArray arr = QJsonDocument::fromJson(data.toUtf8()).array();
+          const std::vector<QString> edgeLabels = {QStringLiteral("Top"), QStringLiteral("Bottom"),
+                                                   QStringLiteral("Left"), QStringLiteral("Right")};
+          const QStringList edgeKeys = {QStringLiteral("top"), QStringLiteral("bottom"),
+                                        QStringLiteral("left"), QStringLiteral("right")};
+          const std::vector<QString> visLabels = {QStringLiteral("Always Visible"), QStringLiteral("Auto Hide"),
+                                                  QStringLiteral("Dodge Windows"), QStringLiteral("Windows Go Below")};
+          const QStringList visKeys = {QStringLiteral("always-visible"), QStringLiteral("auto-hide"),
+                                       QStringLiteral("dodge-windows"), QStringLiteral("windows-go-below")};
+
+          for (const QJsonValue& val : arr) {
+            const QJsonObject p = val.toObject();
+            const bool isDock = p.value(QStringLiteral("usesDock")).toBool();
+            const QString pid = p.value(QStringLiteral("id")).toString();
+            const bool enabled = p.value(QStringLiteral("enabled")).toBool(true);
+            const QString edge = p.value(QStringLiteral("edge")).toString(QStringLiteral("top"));
+            const QString vis = p.value(QStringLiteral("visibility")).toString(QStringLiteral("always-visible"));
+            const bool floating = p.value(QStringLiteral("floating")).toBool();
+            const int thick = p.value(QStringLiteral("thicknessPx")).toInt(isDock ? 69 : 28);
+            const int cornerRad = p.value(QStringLiteral("cornerRadiusPx")).toInt(isDock ? 18 : 0);
+            const int edgeIdx = std::max(0, static_cast<int>(edgeKeys.indexOf(edge)));
+            const int visIdx = std::max(0, static_cast<int>(visKeys.indexOf(vis)));
+
+            const int dockIconPx = std::clamp(thick - 17, 24, 96);
+            const QString sub = isDock
+                ? QStringLiteral("%1 · %2 px icons · %3")
+                      .arg(edgeLabels[static_cast<std::size_t>(edgeIdx)])
+                      .arg(dockIconPx)
+                      .arg(visLabels[static_cast<std::size_t>(visIdx)])
+                : QStringLiteral("%1 · %2 px · %3 · %4")
+                      .arg(edgeLabels[static_cast<std::size_t>(edgeIdx)])
+                      .arg(thick)
+                      .arg(floating ? QStringLiteral("Floating") : QStringLiteral("Flush"))
+                      .arg(visLabels[static_cast<std::size_t>(visIdx)]);
+
+            auto* exp = lerp::kit::ui::ExpanderRow(pid)
+                            .subtitle(sub)
+                            .icon(IconId::Dock, enabled ? ColorRole::Accent : ColorRole::TextMuted)
+                            .get();
+
+            exp->addRow(lerp::kit::ui::SwitchRow(QStringLiteral("Enabled"))
+                            .checked(enabled)
+                            .onToggled([pid, patchPanel](bool on) {
+                              patchPanel(pid, QStringLiteral("enabled"), on ? QStringLiteral("true") : QStringLiteral("false"));
+                            })
+                            .get());
+
+            exp->addRow(lerp::kit::ui::ComboRow(QStringLiteral("Screen Edge"))
+                            .options(edgeLabels)
+                            .selectedIndex(edgeIdx)
+                            .onChanged([pid, edgeKeys, patchPanel](int i) {
+                              if (i < 0 || i >= edgeKeys.size()) return;
+                              patchPanel(pid, QStringLiteral("edge"), edgeKeys[i]);
+                            })
+                            .get());
+
+            exp->addRow(lerp::kit::ui::ComboRow(QStringLiteral("Visibility"))
+                            .options(visLabels)
+                            .selectedIndex(visIdx)
+                            .onChanged([pid, visKeys, patchPanel](int i) {
+                              if (i < 0 || i >= visKeys.size()) return;
+                              patchPanel(pid, QStringLiteral("visibility"), visKeys[i]);
+                            })
+                            .get());
+
+            if (isDock) {
+              exp->addRow(lerp::kit::ui::SliderRow(QStringLiteral("Icon size"))
+                              .range(32, 84)
+                              .step(2)
+                              .decimals(0)
+                              .unitSuffix(QStringLiteral(" px"))
+                              .sliderWidth(kNativeSliderWidth)
+                              .value(static_cast<qreal>(dockIconPx))
+                              .onValueChanged([pid, patchPanel](qreal v) {
+                                const int nextThick = std::clamp(static_cast<int>(std::lround(v)), 24, 96) + 17;
+                                patchPanel(pid, QStringLiteral("thicknessPx"), QString::number(nextThick), false);
+                              })
+                              .get());
+              exp->addRow(lerp::kit::ui::SliderRow(QStringLiteral("Corner radius"))
+                              .range(6, 32)
+                              .step(2)
+                              .decimals(0)
+                              .unitSuffix(QStringLiteral(" px"))
+                              .sliderWidth(kNativeSliderWidth)
+                              .value(static_cast<qreal>(cornerRad))
+                              .onValueChanged([pid, patchPanel](qreal v) {
+                                patchPanel(pid, QStringLiteral("cornerRadiusPx"),
+                                           QString::number(static_cast<int>(std::lround(v))), false);
+                              })
+                              .get());
+            } else {
+              exp->addRow(lerp::kit::ui::SwitchRow(QStringLiteral("Floating"))
+                              .checked(floating)
+                              .onToggled([pid, patchPanel](bool on) {
+                                patchPanel(pid, QStringLiteral("floating"), on ? QStringLiteral("true") : QStringLiteral("false"));
+                              })
+                              .get());
+
+              exp->addRow(lerp::kit::ui::SliderRow(QStringLiteral("Thickness"))
+                              .range(24, 64)
+                              .step(2)
+                              .decimals(0)
+                              .unitSuffix(QStringLiteral(" px"))
+                              .sliderWidth(kNativeSliderWidth)
+                              .value(static_cast<qreal>(thick))
+                              .onValueChanged([pid, patchPanel](qreal v) {
+                                patchPanel(pid, QStringLiteral("thicknessPx"),
+                                           QString::number(static_cast<int>(std::lround(v))), false);
+                              })
+                              .get());
+            }
+
+            panelsPtr->addRow(exp);
+          }
+
+          auto* resetBtn = lerp::kit::ui::Button(QStringLiteral("Reset"))
+                               .variant(ButtonVariant::Secondary)
+                               .onClick([scopePtr, backend, triggerRefresh]() {
+                                 if (!scopePtr) return;
+                                 SettingsBackend::shellIpcAsync(
+                                     scopePtr.data(), {QStringLiteral("layout"), QStringLiteral("reset")},
+                                     [scopePtr, backend, triggerRefresh](ShellIpcStatus rstSt, const QString&) {
+                                       if (!scopePtr) return;
+                                       if (rstSt == ShellIpcStatus::Ok) {
+                                         emit backend->toastMessage(QStringLiteral("Reset desktop layout to Lerp Default"));
+                                         triggerRefresh();
+                                       }
+                                     });
+                               })
+                               .get();
+          panelsPtr->addRow(
+              lerp::kit::ui::ActionRow(QStringLiteral("Reset Desktop Layout"))
+                  .subtitle(QStringLiteral("Restore the default top bar and floating dock"))
+                  .suffix(resetBtn)
+                  .get());
+        });
+  };
+  // Keep refreshLayout alive for the lifetime of ctx.pageScope.
+  QObject::connect(ctx.pageScope, &QObject::destroyed, ctx.pageScope, [refreshLayout]() {});
+  (*refreshLayout)();
+
+  auto* g1 = makeGroup(root, QStringLiteral("Dock Magnification"));
   g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Magnification"))
           .subtitle(QStringLiteral("Enlarge hovered dock icons smoothly"))
@@ -1097,37 +1327,6 @@ void buildDockPage(FlexItem* root, PageContext& ctx) {
           .unitSuffix(QStringLiteral("×"))
           .sliderWidth(kNativeSliderWidth)
           .bindValue(SettingsCore::bindDebounced(dock.magnification, ctx.pageScope))
-          .get());
-
-  const std::vector<QString> hideLabels = {QStringLiteral("Always Show"), QStringLiteral("Smart Dodge"), QStringLiteral("Auto-hide")};
-  const std::vector<QString> hideKeys = {QStringLiteral("never"), QStringLiteral("smart"), QStringLiteral("always")};
-  const QString curHide = dock.hideMode.get().isEmpty() ? QStringLiteral("smart") : dock.hideMode.get();
-  int hideIdx = 1;
-  for (int i = 0; i < 3; ++i) {
-    if (hideKeys[static_cast<std::size_t>(i)] == curHide) hideIdx = i;
-  }
-  auto* hideCombo = addComboRow(g1, QStringLiteral("Visibility"), QStringLiteral("When the dock hides behind windows"),
-                                hideLabels, hideIdx, [&dock, hideKeys](int i) {
-                                  if (i >= 0 && i < static_cast<int>(hideKeys.size())) {
-                                    dock.hideMode.set(hideKeys[static_cast<std::size_t>(i)]);
-                                  }
-                                });
-  dock.hideMode.observe(ctx.pageScope, [hideCombo, hideKeys](const QString& cur) {
-    for (int i = 0; i < static_cast<int>(hideKeys.size()); ++i) {
-      if (hideKeys[static_cast<std::size_t>(i)] == cur) {
-        hideCombo->setSelectedIndex(i);
-        break;
-      }
-    }
-  });
-  g1->addRow(
-      lerp::kit::ui::SliderRow(QStringLiteral("Corner radius"))
-          .range(6, 32)
-          .step(2)
-          .decimals(0)
-          .unitSuffix(QStringLiteral(" px"))
-          .sliderWidth(kNativeSliderWidth)
-          .bindValue(SettingsCore::bindDoubleDebounced(dock.cornerRadius, ctx.pageScope))
           .get());
 
   auto* g2 = makeGroup(root, QStringLiteral("Indicators & Behavior"));
@@ -1406,20 +1605,68 @@ void buildMenuBarPage(FlexItem* root, PageContext& ctx) {
   auto& bar = s.bar();
   auto& sys = s.system();
   auto* g1 = makeGroup(root, QStringLiteral("Top Menu Bar"));
-  g1->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Show Menu Bar"))
-          .icon(IconId::Menubar, ColorRole::TextMuted)
-          .bindChecked(SettingsCore::bind(bar.barEnabled, ctx.pageScope))
-          .get());
-  g1->addRow(
-      lerp::kit::ui::SliderRow(QStringLiteral("Bar height"))
-          .range(24, 40)
-          .step(2)
-          .decimals(0)
-          .unitSuffix(QStringLiteral(" px"))
-          .sliderWidth(kNativeSliderWidth)
-          .bindValue(SettingsCore::bindDoubleDebounced(bar.barHeight, ctx.pageScope))
-          .get());
+  auto* showBarRow = lerp::kit::ui::SwitchRow(QStringLiteral("Show Menu Bar"))
+                         .icon(IconId::Menubar, ColorRole::TextMuted)
+                         .get();
+  auto* barHeightRow = lerp::kit::ui::SliderRow(QStringLiteral("Bar height"))
+                           .range(24, 40)
+                           .step(2)
+                           .decimals(0)
+                           .unitSuffix(QStringLiteral(" px"))
+                           .sliderWidth(kNativeSliderWidth)
+                           .value(28.0)
+                           .get();
+  g1->addRow(showBarRow);
+  g1->addRow(barHeightRow);
+  {
+    auto barPanelId = std::make_shared<QString>(QStringLiteral("top-bar"));
+    auto syncing = std::make_shared<bool>(false);
+    QPointer<QObject> scopePtr(ctx.pageScope);
+    QPointer<SwitchRow> showRowPtr(showBarRow);
+    QPointer<SliderRow> heightRowPtr(barHeightRow);
+    SettingsBackend* backend = ctx.backend;
+
+    showBarRow->setOnToggled([scopePtr, backend, barPanelId, syncing](bool on) {
+      if (!scopePtr || *syncing || barPanelId->isEmpty()) return;
+      SettingsBackend::shellIpcAsync(
+          scopePtr.data(),
+          {QStringLiteral("panel"), QStringLiteral("set"), *barPanelId, QStringLiteral("enabled"),
+           on ? QStringLiteral("true") : QStringLiteral("false")},
+          [backend](ShellIpcStatus st, const QString&) {
+            if (st != ShellIpcStatus::Ok) emit backend->toastMessage(QStringLiteral("Could not update menu bar"));
+          });
+    });
+    barHeightRow->setOnValueChanged([scopePtr, backend, barPanelId, syncing](qreal v) {
+      if (!scopePtr || *syncing || barPanelId->isEmpty()) return;
+      SettingsBackend::shellIpcAsync(
+          scopePtr.data(),
+          {QStringLiteral("panel"), QStringLiteral("set"), *barPanelId, QStringLiteral("thicknessPx"),
+           QString::number(static_cast<int>(std::lround(v)))},
+          [backend](ShellIpcStatus st, const QString&) {
+            if (st != ShellIpcStatus::Ok) emit backend->toastMessage(QStringLiteral("Could not update bar height"));
+          });
+    });
+
+    SettingsBackend::shellIpcAsync(
+        scopePtr.data(), {QStringLiteral("panel"), QStringLiteral("list")},
+        [scopePtr, showRowPtr, heightRowPtr, barPanelId, syncing](ShellIpcStatus st, const QString& data) {
+          if (!scopePtr || !showRowPtr || !heightRowPtr || st != ShellIpcStatus::Ok) return;
+          const QJsonArray arr = QJsonDocument::fromJson(data.toUtf8()).array();
+          for (const QJsonValue& v : arr) {
+            const QJsonObject obj = v.toObject();
+            if (obj.value(QStringLiteral("usesDock")).toBool()) continue;
+            *barPanelId = obj.value(QStringLiteral("id")).toString();
+            *syncing = true;
+            showRowPtr->setChecked(obj.value(QStringLiteral("enabled")).toBool(true));
+            heightRowPtr->setValue(static_cast<qreal>(obj.value(QStringLiteral("thicknessPx")).toInt(28)));
+            *syncing = false;
+            return;
+          }
+          barPanelId->clear();
+          showRowPtr->setVisibleInLayout(false);
+          heightRowPtr->setVisibleInLayout(false);
+        });
+  }
   g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("24-hour clock"))
           .bindChecked(SettingsCore::bind(bar.use24h, ctx.pageScope))

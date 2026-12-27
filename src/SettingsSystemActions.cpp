@@ -497,7 +497,7 @@ void SettingsBackend::shellIpcAsync(
     tryParse(false);
   });
   auto onEnd = [sock, buf, connected, wrote, tryParse, finish]() mutable {
-    buf->append(sock->readAll());
+    if (sock->isOpen()) buf->append(sock->readAll());
     if (!tryParse(true)) {
       const ShellIpcStatus st = (*connected || *wrote) ? ShellIpcStatus::Ambiguous : ShellIpcStatus::Unavailable;
       finish(st, sock->errorString());
