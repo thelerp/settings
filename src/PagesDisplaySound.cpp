@@ -7,14 +7,21 @@
 
 #include <lerp/kit/UI.hpp>
 
+#include <QFileInfo>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QProcess>
 #include <QQuickPaintedItem>
 #include <QRegularExpression>
+#include <QSet>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace lerp::settings {
@@ -22,6 +29,9 @@ using namespace lerp::kit;
 using namespace lerp::settings::ui;
 
 namespace {
+
+constexpr qreal kAppSearchWidth = 220.0;
+constexpr int kMaxVisibleAppRows = 60;
 
 QString shortDisplayTitle(const MonitorInfo& mon) {
   static const QRegularExpression kZeroTrail(QStringLiteral("\\s+0{4,}\\b"));
@@ -45,21 +55,59 @@ QString shortDisplayTitle(const MonitorInfo& mon) {
   return mon.name.isEmpty() ? QStringLiteral("Display") : mon.name;
 }
 
-// Dot-grid monitor topology stage using semantic ColorRole & Tokens.
+QSizeF monitorLogicalSize(const MonitorInfo& mon) noexcept {
+  const double effScale = (std::isfinite(mon.scale) && mon.scale > 0.0) ? mon.scale : 1.0;
+  const bool rotated = (mon.transform % 2) == 1;
+  const double w = static_cast<double>(rotated ? mon.height : mon.width) / effScale;
+  const double h = static_cast<double>(rotated ? mon.width : mon.height) / effScale;
+  return QSizeF(std::max(320.0, w), std::max(200.0, h));
+}
+
+QString formatAlertSoundValue(const QString& value) {
+  const QString trimmed = value.trimmed();
+  if (trimmed.isEmpty()) return QStringLiteral("Default");
+  if (trimmed.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0) {
+    return QStringLiteral("None");
+  }
+  const QString formatted = AudioBridge::formatSoundLabel(QFileInfo(trimmed).fileName());
+  return formatted.isEmpty() ? trimmed : formatted;
+}
+
+QString formatColorKind(const QString& kind) {
+  const QString k = kind.trimmed().toLower();
+  if (k == QLatin1String("display")) return QStringLiteral("Display");
+  if (k == QLatin1String("printer")) return QStringLiteral("Printer");
+  if (k == QLatin1String("webcam")) return QStringLiteral("Webcam");
+  if (k == QLatin1String("camera")) return QStringLiteral("Camera");
+  if (k == QLatin1String("scanner")) return QStringLiteral("Scanner");
+  if (k.isEmpty()) return QStringLiteral("Color Device");
+  return k.at(0).toUpper() + k.mid(1);
+}
+
+IconId iconForColorKind(const QString& kind) {
+  const QString k = kind.trimmed().toLower();
+  if (k == QLatin1String("display")) return IconId::Monitor;
+  if (k == QLatin1String("printer")) return IconId::Printer;
+  if (k == QLatin1String("webcam") || k == QLatin1String("camera")) return IconId::Camera;
+  return IconId::Palette;
+}
+
 class MonitorTopologyCanvas final : public QQuickPaintedItem {
 public:
   explicit MonitorTopologyCanvas(QQuickItem* parent = nullptr)
       : QQuickPaintedItem(parent) {
     setAntialiasing(true);
     setAcceptedMouseButtons(Qt::LeftButton);
-    setImplicitHeight(134.0);
-    setHeight(134.0);
+    setImplicitHeight(176.0);
+    setHeight(176.0);
     connect(&Theme::instance(), &Theme::changed, this, [this]() { update(); });
   }
 
   void setMonitors(std::vector<MonitorInfo> mons, int selectedIdx) {
     m_mons = std::move(mons);
     m_selected = selectedIdx;
+    m_dragIdx = -1;
+    m_dragMoved = false;
     update();
   }
 
@@ -69,6 +117,10 @@ public:
   }
 
   void setOnSelect(std::function<void(int)> cb) { m_onSelect = std::move(cb); }
+
+  void setOnArrangementChanged(std::function<void(const std::vector<MonitorInfo>&)> cb) {
+    m_onArrangementChanged = std::move(cb);
+  }
 
   void paint(QPainter* p) override {
     p->setRenderHint(QPainter::Antialiasing, true);
@@ -85,44 +137,32 @@ public:
     const QColor fgMuted = resolveColor(ColorRole::TextMuted);
     const QColor standCol = resolveColor(ColorRole::SurfaceHighest);
 
-    // Subtle dot grid
     p->setPen(Qt::NoPen);
     p->setBrush(dotCol);
-    constexpr qreal step = 18.0;
+    constexpr qreal kGridStep = 18.0;
     const qreal dotSz = std::max<qreal>(1.0 / dpr, snapPhys(1.5, dpr));
-    for (qreal gx = 14.0; gx < w - 6.0; gx += step) {
-      for (qreal gy = 14.0; gy < h - 4.0; gy += step) {
+    for (qreal gx = Tokens::Space::Md; gx < w - Tokens::Space::Sm; gx += kGridStep) {
+      for (qreal gy = Tokens::Space::Md; gy < h - Tokens::Space::Xs; gy += kGridStep) {
         p->drawRect(QRectF(snapPhys(gx, dpr), snapPhys(gy, dpr), dotSz, dotSz));
       }
     }
 
     std::vector<MonitorInfo> list = m_mons;
     if (list.empty()) {
-      MonitorInfo mon;
-      mon.name = QStringLiteral("DP-1");
-      mon.width = 2560;
-      mon.height = 1440;
-      mon.refreshRate = 60.0;
-      list.push_back(mon);
+      MonitorInfo fallback;
+      fallback.name = QStringLiteral("DP-1");
+      fallback.width = 2560;
+      fallback.height = 1440;
+      fallback.refreshRate = 60.0;
+      list.push_back(fallback);
     }
 
-    constexpr qreal kMonH = 76.0;
-    const qreal kGap = Tokens::Space::Lg;
-    qreal totalW = 0.0;
-    std::vector<qreal> widths;
-    widths.reserve(list.size());
-    for (const auto& m : list) {
-      const qreal aspect = std::clamp(static_cast<qreal>(m.width) / std::max<qreal>(1.0, m.height), 1.35, 2.05);
-      const qreal mw = snapPhys(kMonH * aspect, dpr);
-      widths.push_back(mw);
-      totalW += mw;
+    if (m_dragIdx < 0) {
+      computeViewport(list, w, h);
     }
-    if (list.size() > 1) totalW += kGap * static_cast<qreal>(list.size() - 1);
 
-    qreal x = snapPhys((w - totalW) * 0.5, dpr);
-    const qreal y = snapPhys(Tokens::Space::Xxl, dpr);
     m_hitRects.clear();
-    m_hitRects.reserve(list.size());
+    m_hitRects.resize(list.size());
 
     QFont nameFont(Theme::instance().fontFamily());
     nameFont.setPixelSize(Tokens::Type::BodySm);
@@ -133,49 +173,80 @@ public:
     resFont.setWeight(QFont::Normal);
 
     const qreal physPx = 1.0 / dpr;
-    for (std::size_t i = 0; i < list.size(); ++i) {
+    std::vector<std::size_t> drawOrder(list.size());
+    for (std::size_t i = 0; i < list.size(); ++i) drawOrder[i] = i;
+    if (m_dragIdx >= 0 && static_cast<std::size_t>(m_dragIdx) < drawOrder.size()) {
+      const std::size_t dragged = static_cast<std::size_t>(m_dragIdx);
+      drawOrder.erase(std::remove(drawOrder.begin(), drawOrder.end(), dragged), drawOrder.end());
+      drawOrder.push_back(dragged);
+    }
+
+    for (const std::size_t i : drawOrder) {
       const auto& m = list[i];
-      const qreal mw = widths[i];
+      const QSizeF lsz = monitorLogicalSize(m);
+      const qreal sx = m_originX + static_cast<qreal>(m.x) * m_scale;
+      const qreal sy = m_originY + static_cast<qreal>(m.y) * m_scale;
+      const qreal sw = std::max<qreal>(72.0, lsz.width() * m_scale);
+      const qreal sh = std::max<qreal>(48.0, lsz.height() * m_scale);
+      const QRectF screen = snapPhysRect(QRectF(sx, sy, sw, sh), dpr);
+      m_hitRects[i] = screen;
+
       const bool sel = (static_cast<int>(i) == m_selected);
-      const QRectF screen = snapPhysRect(QRectF(x, y, mw, kMonH), dpr);
-      m_hitRects.push_back(screen);
+      const bool dragging = (static_cast<int>(i) == m_dragIdx);
+
+      p->save();
+      if (m.disabled) p->setOpacity(Tokens::Opacity::Disabled);
 
       p->setBrush(bodyBg);
-      if (sel) {
+      if (sel || dragging) {
         const qreal halfPen = snapPhys(Tokens::Border::Ring * 0.5, dpr);
         p->setPen(QPen(accent, Tokens::Border::Ring));
-        p->drawRoundedRect(screen.adjusted(halfPen, halfPen, -halfPen, -halfPen), Tokens::Radius::Md, Tokens::Radius::Md);
+        p->drawRoundedRect(screen.adjusted(halfPen, halfPen, -halfPen, -halfPen),
+                           Tokens::Radius::Md, Tokens::Radius::Md);
       } else {
         const qreal halfPen = physPx * 0.5;
         p->setPen(QPen(bodyBorder, Tokens::Border::Hairline));
-        p->drawRoundedRect(screen.adjusted(halfPen, halfPen, -halfPen, -halfPen), Tokens::Radius::Md, Tokens::Radius::Md);
+        p->drawRoundedRect(screen.adjusted(halfPen, halfPen, -halfPen, -halfPen),
+                           Tokens::Radius::Md, Tokens::Radius::Md);
       }
 
-      // Subtle top bar accent line inside monitor diagram
       p->setPen(Qt::NoPen);
       p->setBrush(bodyBorder);
-      p->drawRoundedRect(snapPhysRect(QRectF(screen.left() + 6.0, screen.top() + 6.0, screen.width() - 12.0, 3.0), dpr), 1.5, 1.5);
+      p->drawRoundedRect(snapPhysRect(QRectF(screen.left() + Tokens::Space::Sm,
+                                             screen.top() + Tokens::Space::Sm,
+                                             std::max<qreal>(12.0, screen.width() - Tokens::Space::Lg),
+                                             3.0),
+                                      dpr),
+                         Tokens::Radius::Xs * 0.5, Tokens::Radius::Xs * 0.5);
 
+      const qreal midY = screen.center().y();
       p->setFont(nameFont);
       p->setPen(fgText);
-      p->drawText(QRectF(screen.left() + 4.0, screen.top() + 24.0, screen.width() - 8.0, 18.0),
+      p->drawText(QRectF(screen.left() + Tokens::Space::Xs, midY - 14.0,
+                         screen.width() - Tokens::Space::Sm, 18.0),
                   Qt::AlignHCenter | Qt::AlignVCenter, m.name);
 
       p->setFont(resFont);
       p->setPen(fgMuted);
-      p->drawText(QRectF(screen.left() + 4.0, screen.top() + 44.0, screen.width() - 8.0, 16.0),
-                  Qt::AlignHCenter | Qt::AlignVCenter,
-                  QStringLiteral("%1 × %2").arg(m.width).arg(m.height));
+      const QString subText = m.disabled
+          ? QStringLiteral("Disabled")
+          : (dragging ? QStringLiteral("%1, %2").arg(m.x).arg(m.y)
+                      : QStringLiteral("%1 × %2").arg(m.width).arg(m.height));
+      p->drawText(QRectF(screen.left() + Tokens::Space::Xs, midY + 4.0,
+                         screen.width() - Tokens::Space::Sm, 16.0),
+                  Qt::AlignHCenter | Qt::AlignVCenter, subText);
 
-      // Minimal stand neck + foot
-      const qreal cx = snapPhys(screen.center().x(), dpr);
-      p->setPen(Qt::NoPen);
-      p->setBrush(standCol);
-      p->drawRect(snapPhysRect(QRectF(cx - 7.0, screen.bottom(), 14.0, 9.0), dpr));
-      p->setBrush(bodyBorder);
-      p->drawRoundedRect(snapPhysRect(QRectF(cx - 22.0, screen.bottom() + 9.0, 44.0, 3.0), dpr), 1.5, 1.5);
+      if (screen.bottom() + Tokens::Space::Md < h) {
+        const qreal cx = snapPhys(screen.center().x(), dpr);
+        p->setPen(Qt::NoPen);
+        p->setBrush(standCol);
+        p->drawRect(snapPhysRect(QRectF(cx - 6.0, screen.bottom(), 12.0, 8.0), dpr));
+        p->setBrush(bodyBorder);
+        p->drawRoundedRect(snapPhysRect(QRectF(cx - 18.0, screen.bottom() + 8.0, 36.0, 3.0), dpr),
+                           Tokens::Radius::Xs * 0.5, Tokens::Radius::Xs * 0.5);
+      }
 
-      x = snapPhys(x + mw + kGap, dpr);
+      p->restore();
     }
   }
 
@@ -187,23 +258,172 @@ protected:
 
   void mousePressEvent(QMouseEvent* ev) override {
     const QPointF pt = ev->position();
-    for (std::size_t i = 0; i < m_hitRects.size(); ++i) {
-      if (m_hitRects[i].contains(pt)) {
-        m_selected = static_cast<int>(i);
-        update();
-        if (m_onSelect) m_onSelect(m_selected);
-        ev->accept();
-        return;
+    for (int i = static_cast<int>(m_hitRects.size()) - 1; i >= 0; --i) {
+      if (!m_hitRects[static_cast<std::size_t>(i)].contains(pt)) continue;
+      m_selected = i;
+      if (m_onSelect) m_onSelect(m_selected);
+      if (m_mons.size() > 1 && i < static_cast<int>(m_mons.size()) &&
+          !m_mons[static_cast<std::size_t>(i)].disabled) {
+        m_dragIdx = i;
+        m_dragStartPos = pt;
+        m_dragOrigX = m_mons[static_cast<std::size_t>(i)].x;
+        m_dragOrigY = m_mons[static_cast<std::size_t>(i)].y;
+        m_dragMoved = false;
       }
+      update();
+      ev->accept();
+      return;
     }
     ev->ignore();
   }
 
+  void mouseMoveEvent(QMouseEvent* ev) override {
+    if (m_dragIdx < 0 || static_cast<std::size_t>(m_dragIdx) >= m_mons.size() || m_scale <= 1e-6) {
+      ev->ignore();
+      return;
+    }
+    const QPointF deltaPx = ev->position() - m_dragStartPos;
+    if (!m_dragMoved && std::hypot(deltaPx.x(), deltaPx.y()) < 3.0) {
+      ev->accept();
+      return;
+    }
+    m_dragMoved = true;
+
+    const double rawX = static_cast<double>(m_dragOrigX) + deltaPx.x() / m_scale;
+    const double rawY = static_cast<double>(m_dragOrigY) + deltaPx.y() / m_scale;
+    const QSizeF dSize = monitorLogicalSize(m_mons[static_cast<std::size_t>(m_dragIdx)]);
+    const double dw = dSize.width();
+    const double dh = dSize.height();
+    const double snapTol = std::max(40.0, 14.0 / m_scale);
+
+    double bestX = rawX;
+    double bestY = rawY;
+    double bestDx = snapTol + 1.0;
+    double bestDy = snapTol + 1.0;
+
+    auto trySnapX = [&](double candidate) {
+      const double diff = std::abs(rawX - candidate);
+      if (diff <= snapTol && diff < bestDx) {
+        bestDx = diff;
+        bestX = candidate;
+      }
+    };
+    auto trySnapY = [&](double candidate) {
+      const double diff = std::abs(rawY - candidate);
+      if (diff <= snapTol && diff < bestDy) {
+        bestDy = diff;
+        bestY = candidate;
+      }
+    };
+
+    for (std::size_t j = 0; j < m_mons.size(); ++j) {
+      if (static_cast<int>(j) == m_dragIdx || m_mons[j].disabled) continue;
+      const auto& other = m_mons[j];
+      const QSizeF oSize = monitorLogicalSize(other);
+      const double ox = static_cast<double>(other.x);
+      const double oy = static_cast<double>(other.y);
+      const double ow = oSize.width();
+      const double oh = oSize.height();
+
+      trySnapX(ox + ow);
+      trySnapX(ox - dw);
+      trySnapX(ox);
+      trySnapX(ox + ow - dw);
+      trySnapX(ox + (ow - dw) * 0.5);
+
+      trySnapY(oy + oh);
+      trySnapY(oy - dh);
+      trySnapY(oy);
+      trySnapY(oy + oh - dh);
+      trySnapY(oy + (oh - dh) * 0.5);
+    }
+
+    auto& dragged = m_mons[static_cast<std::size_t>(m_dragIdx)];
+    dragged.x = static_cast<int>(std::lround(bestX));
+    dragged.y = static_cast<int>(std::lround(bestY));
+    update();
+    ev->accept();
+  }
+
+  void mouseReleaseEvent(QMouseEvent* ev) override {
+    if (m_dragIdx < 0) {
+      ev->ignore();
+      return;
+    }
+    const bool moved = m_dragMoved;
+    m_dragIdx = -1;
+    m_dragMoved = false;
+
+    if (moved && m_mons.size() > 1) {
+      int minX = std::numeric_limits<int>::max();
+      int minY = std::numeric_limits<int>::max();
+      for (const auto& mon : m_mons) {
+        if (mon.disabled) continue;
+        minX = std::min(minX, mon.x);
+        minY = std::min(minY, mon.y);
+      }
+      if (minX != std::numeric_limits<int>::max() && minY != std::numeric_limits<int>::max()) {
+        for (auto& mon : m_mons) {
+          if (mon.disabled) continue;
+          mon.x -= minX;
+          mon.y -= minY;
+        }
+      }
+      if (m_onArrangementChanged) m_onArrangementChanged(m_mons);
+    }
+    update();
+    ev->accept();
+  }
+
 private:
+  void computeViewport(const std::vector<MonitorInfo>& list, qreal w, qreal h) {
+    qreal minX = std::numeric_limits<qreal>::max();
+    qreal minY = std::numeric_limits<qreal>::max();
+    qreal maxX = std::numeric_limits<qreal>::lowest();
+    qreal maxY = std::numeric_limits<qreal>::lowest();
+
+    for (const auto& m : list) {
+      const QSizeF sz = monitorLogicalSize(m);
+      minX = std::min<qreal>(minX, static_cast<qreal>(m.x));
+      minY = std::min<qreal>(minY, static_cast<qreal>(m.y));
+      maxX = std::max<qreal>(maxX, static_cast<qreal>(m.x) + sz.width());
+      maxY = std::max<qreal>(maxY, static_cast<qreal>(m.y) + sz.height());
+    }
+
+    const qreal worldW = std::max<qreal>(1.0, maxX - minX);
+    const qreal worldH = std::max<qreal>(1.0, maxY - minY);
+    const qreal padX = Tokens::Space::Xl;
+    const qreal padTop = Tokens::Space::Lg;
+    const qreal padBot = Tokens::Space::Xxl;
+    const qreal availW = std::max<qreal>(40.0, w - padX * 2.0);
+    const qreal availH = std::max<qreal>(40.0, h - padTop - padBot);
+
+    qreal fitScale = std::min(availW / worldW, availH / worldH);
+    const qreal maxSingleH = 96.0;
+    if (list.size() == 1) {
+      fitScale = std::min(fitScale, maxSingleH / worldH);
+    }
+    m_scale = std::max<qreal>(0.01, fitScale);
+
+    const qreal contentW = worldW * m_scale;
+    const qreal contentH = worldH * m_scale;
+    m_originX = (w - contentW) * 0.5 - minX * m_scale;
+    m_originY = padTop + (availH - contentH) * 0.5 - minY * m_scale;
+  }
+
   std::vector<MonitorInfo> m_mons;
   std::vector<QRectF> m_hitRects;
   int m_selected = 0;
+  int m_dragIdx = -1;
+  QPointF m_dragStartPos;
+  int m_dragOrigX = 0;
+  int m_dragOrigY = 0;
+  bool m_dragMoved = false;
+  qreal m_scale = 0.05;
+  qreal m_originX = 0.0;
+  qreal m_originY = 0.0;
   std::function<void(int)> m_onSelect;
+  std::function<void(const std::vector<MonitorInfo>&)> m_onArrangementChanged;
 };
 
 void addDisplayPreviewBanner(FlexItem* root, PageContext& ctx) {
@@ -219,15 +439,17 @@ void addDisplayPreviewBanner(FlexItem* root, PageContext& ctx) {
                             .get();
   root->addChild(previewBanner, 0.0);
 
+  QPointer<Banner> safeBanner(previewBanner);
   QObject::connect(be, &SettingsBackend::displayPreviewChanged, ctx.pageScope,
-                   [previewBanner](bool active, int secondsLeft, const QString&) {
+                   [safeBanner](bool active, int secondsLeft, const QString&) {
+                     if (!safeBanner) return;
                      if (active) {
-                       previewBanner->setTitle(
+                       safeBanner->setTitle(
                            QStringLiteral("Keep these display settings? Reverting in %1 s.")
                                .arg(std::max(1, secondsLeft)));
-                       previewBanner->setRevealed(true);
+                       safeBanner->setRevealed(true);
                      } else {
-                       previewBanner->setRevealed(false);
+                       safeBanner->setRevealed(false);
                      }
                    });
   if (const QVariantMap st = be->displayPreviewStatus(); st.value(QStringLiteral("active")).toBool()) {
@@ -245,17 +467,45 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* bright = be->brightness();
   auto selectedIdx = std::make_shared<int>(0);
+  auto editedMonitors = std::make_shared<std::vector<MonitorInfo>>();
+  auto syncingControls = std::make_shared<bool>(false);
 
   addDisplayPreviewBanner(root, ctx);
 
-  // Display topology card (native Card with Radius::Card = 14dp)
   auto* stage = new MonitorTopologyCanvas();
   Label* footTitle = nullptr;
   Label* footSpec = nullptr;
+  auto* applyBtn = makeActionButton(
+      QStringLiteral("Apply Arrangement"), ButtonVariant::Primary, {}, Tokens::ControlSize::Sm);
+
+  auto* applyBar = lerp::kit::ui::HStack()
+                       .padding(Tokens::Space::Xs, Tokens::Space::None)
+                       .spacing(Tokens::Space::Sm)
+                       .align(FlexAlign::Center)
+                       .children(
+                           lerp::kit::ui::Text(QStringLiteral("Drag displays to arrange, then apply changes"))
+                               .fontSize(Tokens::Type::Label)
+                               .color(ColorRole::TextMuted)
+                               .grow(1.0),
+                           lerp::kit::ui::Child(applyBtn, 0.0))
+                       .get();
+  applyBar->setVisibleInLayout(false);
+
+  QPointer<FlexItem> safeApplyBar(applyBar);
+  applyBtn->setOnClick([be, editedMonitors, safeApplyBar]() {
+    if (editedMonitors->empty()) return;
+    be->applyMonitorArrangement(*editedMonitors);
+    if (safeApplyBar) {
+      safeApplyBar->setVisibleInLayout(false);
+      relayoutAncestors(safeApplyBar);
+    }
+  });
+
   auto* topoBody = lerp::kit::ui::VStack()
                        .spacing(Tokens::Space::Sm)
                        .children(
                            lerp::kit::ui::Child(stage, 0.0),
+                           lerp::kit::ui::Child(applyBar, 0.0),
                            lerp::kit::ui::Divider(false),
                            lerp::kit::ui::HStack()
                                .padding(Tokens::Space::Xs, Tokens::Space::None)
@@ -273,9 +523,6 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
                                        .ref(footSpec)))
                        .get();
   makeContentCard(root, topoBody);
-
-  // Configuration Group
-  auto* cfgGroup = makeGroup(root, QStringLiteral("Configuration"));
 
   auto currentMonitor = [be, selectedIdx]() -> const MonitorInfo* {
     const auto& mons = be->monitors();
@@ -303,11 +550,45 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     return best > 0.0 ? best : m.refreshRate;
   };
 
+  // Multi-monitor enable switch in its own conditional group to avoid stray dividers.
+  auto* enableGroup = makeGroup(root);
+  enableGroup->setVisibleInLayout(false);
+  auto* enableSwitch = addSwitchRow(
+      enableGroup, QStringLiteral("Enable Display"),
+      QStringLiteral("Turn this display output on or off"), true, {}, IconId::Power);
+
+  QPointer<SwitchRow> safeEnableSwitch(enableSwitch);
+  enableSwitch->setOnToggled(
+      [be, currentMonitor, syncingControls, safeEnableSwitch, toast = ctx.showToast](bool on) {
+        if (*syncingControls) return;
+        const auto* m = currentMonitor();
+        if (!m) return;
+        if (!on) {
+          int otherEnabled = 0;
+          for (const auto& mon : be->monitors()) {
+            if (!mon.disabled && mon.name != m->name) ++otherEnabled;
+          }
+          if (otherEnabled == 0) {
+            *syncingControls = true;
+            if (safeEnableSwitch) safeEnableSwitch->setChecked(true);
+            *syncingControls = false;
+            if (toast) toast(QStringLiteral("At least one display must remain enabled"));
+            return;
+          }
+        }
+        be->applyMonitorConfig(*m, m->width, m->height, m->refreshRate, m->scale, m->transform,
+                               m->x, m->y, m->vrr, m->bitdepth, !on, m->mirror);
+      });
+
+  // Configuration Group
+  auto* cfgGroup = makeGroup(root, QStringLiteral("Configuration"));
+
   auto resTargets = std::make_shared<std::vector<std::pair<int, int>>>();
   auto* resCombo = addComboRow(
       cfgGroup, QStringLiteral("Resolution"), {},
       {QStringLiteral("Detecting…")}, 0,
-      [be, currentMonitor, resTargets, bestHzForResolution](int idx) {
+      [be, currentMonitor, resTargets, bestHzForResolution, syncingControls](int idx) {
+        if (*syncingControls) return;
         const auto* m = currentMonitor();
         if (!m || idx < 0 || idx >= static_cast<int>(resTargets->size())) return;
         const auto [rw, rh] = (*resTargets)[static_cast<std::size_t>(idx)];
@@ -319,11 +600,14 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   auto* hzCombo = addComboRow(
       cfgGroup, QStringLiteral("Refresh rate"), {},
       {QStringLiteral("60 Hz")}, 0,
-      [be, currentMonitor, hzTargets](int idx) {
+      [be, currentMonitor, hzTargets, syncingControls](int idx) {
+        if (*syncingControls) return;
         const auto* m = currentMonitor();
         if (!m || idx < 0 || idx >= static_cast<int>(hzTargets->size())) return;
-        be->applyMonitorConfig(*m, m->width, m->height, (*hzTargets)[static_cast<std::size_t>(idx)], m->scale, m->transform);
-      });
+        be->applyMonitorConfig(*m, m->width, m->height,
+                               (*hzTargets)[static_cast<std::size_t>(idx)], m->scale, m->transform);
+      },
+      IconId::Activity);
 
   static const std::vector<double> kDefaultScales = {1.0, 1.25, 1.5, 1.75, 2.0};
   auto scaleTargets = std::make_shared<std::vector<double>>(kDefaultScales);
@@ -334,13 +618,46 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
   auto* scaleCombo = addComboRow(
       cfgGroup, QStringLiteral("Display scale"), {},
       initialScaleLabels, 0,
-      [be, currentMonitor, scaleTargets](int idx) {
+      [be, currentMonitor, scaleTargets, syncingControls](int idx) {
+        if (*syncingControls) return;
         const auto* m = currentMonitor();
         if (!m || idx < 0 || idx >= static_cast<int>(scaleTargets->size())) return;
-        be->applyMonitorConfig(*m, m->width, m->height, m->refreshRate, (*scaleTargets)[static_cast<std::size_t>(idx)], m->transform);
-      });
+        be->applyMonitorConfig(*m, m->width, m->height, m->refreshRate,
+                               (*scaleTargets)[static_cast<std::size_t>(idx)], m->transform);
+      },
+      IconId::ZoomIn);
 
-  // Brightness: native sysfs backlight OR external DDC/CI monitor
+  auto* hdrSwitch = addSwitchRow(
+      cfgGroup, QStringLiteral("HDR (10-bit Color)"),
+      QStringLiteral("Use 10-bit color depth on supported displays"), false,
+      [be, currentMonitor, syncingControls](bool on) {
+        if (*syncingControls) return;
+        const auto* m = currentMonitor();
+        if (!m) return;
+        be->applyMonitorConfig(*m, m->width, m->height, m->refreshRate, m->scale, m->transform,
+                               m->x, m->y, m->vrr, on ? 10 : 8, m->disabled, m->mirror);
+      },
+      IconId::Contrast);
+
+  const std::vector<QString> vrrLabels = {
+      QStringLiteral("Off"),
+      QStringLiteral("On"),
+      QStringLiteral("Fullscreen Only"),
+  };
+  auto* vrrCombo = addComboRow(
+      cfgGroup, QStringLiteral("Variable Refresh Rate (VRR)"),
+      QStringLiteral("Reduce screen tearing by synchronizing display refresh rate"),
+      vrrLabels, 0,
+      [be, currentMonitor, syncingControls](int idx) {
+        if (*syncingControls) return;
+        const auto* m = currentMonitor();
+        if (!m) return;
+        const int vrr = std::clamp(idx, 0, 2);
+        be->applyMonitorConfig(*m, m->width, m->height, m->refreshRate, m->scale, m->transform,
+                               m->x, m->y, vrr, m->bitdepth, m->disabled, m->mirror);
+      },
+      IconId::Activity);
+
   if (bright->available()) {
     addNativeSliderRow(cfgGroup, QStringLiteral("Brightness"), QStringLiteral("Backlight level"),
                        5, 100, 1, std::clamp(bright->percent(), 5, 100),
@@ -354,8 +671,11 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
         QStringLiteral("%"), 0,
         [be](double v) { be->setDdcBrightness(static_cast<int>(std::lround(v))); },
         IconId::Sun);
+    QPointer<SliderRow> safeDdc(ddcRow);
     QObject::connect(be, &SettingsBackend::ddcBrightnessReady, ctx.pageScope,
-                     [ddcRow](int pct) { ddcRow->setValue(pct); });
+                     [safeDdc](int pct) {
+                       if (safeDdc) safeDdc->setValue(pct);
+                     });
     be->refreshDdcBrightness();
   }
 
@@ -367,10 +687,17 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
               p.insert(QStringLiteral("index"), *selectedIdx);
               if (!be->monitors().empty()) {
                 p.insert(QStringLiteral("name"),
-                         be->monitors()[static_cast<std::size_t>(std::min(*selectedIdx, static_cast<int>(be->monitors().size()) - 1))].name);
+                         be->monitors()[static_cast<std::size_t>(
+                                            std::min(*selectedIdx, static_cast<int>(be->monitors().size()) - 1))]
+                             .name);
               }
               nav(QStringLiteral("display-monitor"), p);
             });
+
+  addNavRow(cfgGroup, QStringLiteral("Color Management"),
+            QStringLiteral("Manage display and device ICC color profiles"), {},
+            IconId::Palette,
+            [nav = ctx.navigate]() { nav(QStringLiteral("color"), {}); });
 
   // Night Light Group
   auto& sys = be->settings().system();
@@ -384,6 +711,7 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
           .icon(IconId::Moon, ColorRole::TextMuted)
           .bindChecked(SettingsCore::bind(sys.nightOn, ctx.pageScope))
           .get());
+
   auto nightTempBind = SettingsCore::bindDoubleDebounced(sys.nightTemp, ctx.pageScope);
   const int curTemp = std::clamp(static_cast<int>(std::lround(nightTempBind.peek())), 2500, 6000);
   *tempHandle = addFormattedSliderRow(
@@ -399,18 +727,111 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     tempHandle->setValue(std::clamp(temp, 2500.0, 6000.0));
   }, false);
 
-  auto syncSelectedMonitor = [be, selectedIdx, footTitle, footSpec, resCombo, resTargets, hzCombo, hzTargets, scaleCombo, scaleTargets]() {
+  static const std::vector<QString> kScheduleKeys = {
+      QStringLiteral("manual"),
+      QStringLiteral("sunset"),
+      QStringLiteral("custom"),
+  };
+  const std::vector<QString> scheduleLabels = {
+      QStringLiteral("Manual"),
+      QStringLiteral("Sunset to Sunrise"),
+      QStringLiteral("Custom Hours"),
+  };
+  auto scheduleIndexFor = [](const QString& val) -> int {
+    for (int i = 0; i < static_cast<int>(kScheduleKeys.size()); ++i) {
+      if (val.compare(kScheduleKeys[static_cast<std::size_t>(i)], Qt::CaseInsensitive) == 0) {
+        return i;
+      }
+    }
+    return 0;
+  };
+
+  auto* schedCombo = addComboRow(
+      nightGroup, QStringLiteral("Schedule"),
+      QStringLiteral("Automatically toggle Night Light on a schedule"),
+      scheduleLabels, scheduleIndexFor(sys.nightSchedule.get()),
+      [&sys](int idx) {
+        if (idx >= 0 && idx < static_cast<int>(kScheduleKeys.size())) {
+          sys.nightSchedule.set(kScheduleKeys[static_cast<std::size_t>(idx)]);
+        }
+      },
+      IconId::Clock);
+
+  const bool isCustomSchedule = sys.nightSchedule.get().compare(QLatin1String("custom"), Qt::CaseInsensitive) == 0;
+  auto* startHourRow = lerp::kit::ui::SpinRow(QStringLiteral("Start Hour"))
+                           .subtitle(QStringLiteral("Hour to begin warm color temperature"))
+                           .range(0, 23)
+                           .step(1)
+                           .decimals(0)
+                           .unitSuffix(QStringLiteral(":00"))
+                           .enabled(isCustomSchedule)
+                           .bindValue(SettingsCore::bindDouble(sys.nightStartHour, ctx.pageScope))
+                           .get();
+  nightGroup->addRow(startHourRow);
+
+  auto* endHourRow = lerp::kit::ui::SpinRow(QStringLiteral("End Hour"))
+                         .subtitle(QStringLiteral("Hour to return to neutral color temperature"))
+                         .range(0, 23)
+                         .step(1)
+                         .decimals(0)
+                         .unitSuffix(QStringLiteral(":00"))
+                         .enabled(isCustomSchedule)
+                         .bindValue(SettingsCore::bindDouble(sys.nightEndHour, ctx.pageScope))
+                         .get();
+  nightGroup->addRow(endHourRow);
+
+  QPointer<ComboRow> safeSchedCombo(schedCombo);
+  QPointer<SpinRow> safeStartHour(startHourRow);
+  QPointer<SpinRow> safeEndHour(endHourRow);
+  sys.nightSchedule.observe(ctx.pageScope, [safeSchedCombo, safeStartHour, safeEndHour, scheduleIndexFor](const QString& val) {
+    const int idx = scheduleIndexFor(val);
+    if (safeSchedCombo && safeSchedCombo->selectedIndex() != idx) {
+      safeSchedCombo->setSelectedIndex(idx);
+    }
+    const bool custom = (idx == 2);
+    if (safeStartHour) safeStartHour->setEnabled(custom);
+    if (safeEndHour) safeEndHour->setEnabled(custom);
+  }, false);
+
+  QPointer<Label> safeFootTitle(footTitle);
+  QPointer<Label> safeFootSpec(footSpec);
+  QPointer<ComboRow> safeResCombo(resCombo);
+  QPointer<ComboRow> safeHzCombo(hzCombo);
+  QPointer<ComboRow> safeScaleCombo(scaleCombo);
+  QPointer<SwitchRow> safeHdrSwitch(hdrSwitch);
+  QPointer<ComboRow> safeVrrCombo(vrrCombo);
+  QPointer<PreferencesGroup> safeEnableGroup(enableGroup);
+  QPointer<MonitorTopologyCanvas> safeStage(stage);
+
+  auto syncSelectedMonitor = [be, selectedIdx, syncingControls, safeFootTitle, safeFootSpec,
+                              safeResCombo, resTargets, safeHzCombo, hzTargets,
+                              safeScaleCombo, scaleTargets, safeHdrSwitch, safeVrrCombo,
+                              safeEnableGroup, safeEnableSwitch]() {
     const auto& mons = be->monitors();
     if (mons.empty()) return;
     *selectedIdx = std::clamp(*selectedIdx, 0, static_cast<int>(mons.size()) - 1);
     const auto& sm = mons[static_cast<std::size_t>(*selectedIdx)];
 
-    footTitle->setText(shortDisplayTitle(sm));
-    footSpec->setText(QStringLiteral("%1 · %2 × %3 · %4 Hz")
-                          .arg(sm.name)
-                          .arg(sm.width)
-                          .arg(sm.height)
-                          .arg(static_cast<int>(std::lround(sm.refreshRate))));
+    *syncingControls = true;
+
+    if (safeFootTitle) safeFootTitle->setText(shortDisplayTitle(sm));
+    if (safeFootSpec) {
+      safeFootSpec->setText(QStringLiteral("%1 · %2 × %3 · %4 Hz")
+                                .arg(sm.name)
+                                .arg(sm.width)
+                                .arg(sm.height)
+                                .arg(static_cast<int>(std::lround(sm.refreshRate))));
+    }
+
+    if (safeEnableGroup) {
+      const bool multi = mons.size() > 1;
+      safeEnableGroup->setVisibleInLayout(multi);
+      if (safeEnableSwitch) safeEnableSwitch->setChecked(!sm.disabled);
+      relayoutAncestors(safeEnableGroup);
+    }
+
+    if (safeHdrSwitch) safeHdrSwitch->setChecked(sm.bitdepth == 10);
+    if (safeVrrCombo) safeVrrCombo->setSelectedIndex(std::clamp(sm.vrr, 0, 2));
 
     resTargets->clear();
     static const QRegularExpression kModeRe(QStringLiteral("^(\\d+)x(\\d+)@"));
@@ -443,8 +864,10 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
       resOpts.push_back(k == 0 ? QStringLiteral("%1 × %2 (Native)").arg(rw).arg(rh)
                                : QStringLiteral("%1 × %2").arg(rw).arg(rh));
     }
-    resCombo->setOptions(resOpts);
-    resCombo->setSelectedIndex(activeResIdx);
+    if (safeResCombo) {
+      safeResCombo->setOptions(resOpts);
+      safeResCombo->setSelectedIndex(activeResIdx);
+    }
 
     hzTargets->clear();
     std::vector<QString> hzOpts;
@@ -471,10 +894,15 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     double bestHzDiff = 999.0;
     for (int k = 0; k < static_cast<int>(hzTargets->size()); ++k) {
       const double d = std::abs((*hzTargets)[static_cast<std::size_t>(k)] - sm.refreshRate);
-      if (d < bestHzDiff) { bestHzDiff = d; bestHz = k; }
+      if (d < bestHzDiff) {
+        bestHzDiff = d;
+        bestHz = k;
+      }
     }
-    hzCombo->setOptions(hzOpts);
-    hzCombo->setSelectedIndex(bestHz);
+    if (safeHzCombo) {
+      safeHzCombo->setOptions(hzOpts);
+      safeHzCombo->setSelectedIndex(bestHz);
+    }
 
     scaleTargets->clear();
     if (!sm.availableScales.empty()) {
@@ -494,7 +922,10 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     if (sm.scale > 0.0) {
       bool hasCur = false;
       for (double s : *scaleTargets) {
-        if (std::abs(s - sm.scale) < 0.005) { hasCur = true; break; }
+        if (std::abs(s - sm.scale) < 0.005) {
+          hasCur = true;
+          break;
+        }
       }
       if (!hasCur) {
         scaleTargets->push_back(sm.scale);
@@ -509,10 +940,17 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
       const double sv = (*scaleTargets)[static_cast<std::size_t>(k)];
       scaleOpts.push_back(QStringLiteral("%1%").arg(static_cast<int>(std::lround(sv * 100.0))));
       const double d = std::abs(sv - sm.scale);
-      if (d < bestDiff) { bestDiff = d; best = k; }
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = k;
+      }
     }
-    scaleCombo->setOptions(scaleOpts);
-    scaleCombo->setSelectedIndex(best);
+    if (safeScaleCombo) {
+      safeScaleCombo->setOptions(scaleOpts);
+      safeScaleCombo->setSelectedIndex(best);
+    }
+
+    *syncingControls = false;
   };
 
   stage->setOnSelect([selectedIdx, syncSelectedMonitor](int i) {
@@ -520,10 +958,23 @@ void buildDisplaysPage(FlexItem* root, PageContext& ctx) {
     syncSelectedMonitor();
   });
 
-  auto rebuildMonitors = [be, stage, selectedIdx, syncSelectedMonitor]() {
+  stage->setOnArrangementChanged([editedMonitors, safeApplyBar](const std::vector<MonitorInfo>& updated) {
+    *editedMonitors = updated;
+    if (safeApplyBar) {
+      safeApplyBar->setVisibleInLayout(true);
+      relayoutAncestors(safeApplyBar);
+    }
+  });
+
+  auto rebuildMonitors = [be, safeStage, selectedIdx, editedMonitors, safeApplyBar, syncSelectedMonitor]() {
     const auto& mons = be->monitors();
     if (!mons.empty()) *selectedIdx = std::clamp(*selectedIdx, 0, static_cast<int>(mons.size()) - 1);
-    stage->setMonitors(mons, *selectedIdx);
+    *editedMonitors = mons;
+    if (safeApplyBar) {
+      safeApplyBar->setVisibleInLayout(false);
+      relayoutAncestors(safeApplyBar);
+    }
+    if (safeStage) safeStage->setMonitors(mons, *selectedIdx);
     syncSelectedMonitor();
   };
 
@@ -542,7 +993,8 @@ void buildDisplayDetailPage(FlexItem* root, PageContext& ctx) {
                    QStringLiteral("Connect a display to inspect its orientation and mode specifications."));
     return;
   }
-  const auto m = mons[static_cast<std::size_t>(idx)];
+  auto monPtr = std::make_shared<MonitorInfo>(mons[static_cast<std::size_t>(idx)]);
+  const QString targetName = monPtr->name;
 
   addDisplayPreviewBanner(root, ctx);
 
@@ -551,19 +1003,78 @@ void buildDisplayDetailPage(FlexItem* root, PageContext& ctx) {
       QStringLiteral("Standard (0°)"), QStringLiteral("90° Counter-clockwise"),
       QStringLiteral("180° Flipped"), QStringLiteral("270° Clockwise"),
   };
-  addComboRow(g1, QStringLiteral("Rotation"), QStringLiteral("Rotate the desktop orientation on this output"),
-              rots, std::clamp(m.transform, 0, 3), [be, m](int t) {
-                be->applyMonitorConfig(m, m.width, m.height, m.refreshRate, m.scale, t);
-              },
-              IconId::Monitor);
+  auto* rotCombo = addComboRow(
+      g1, QStringLiteral("Rotation"), QStringLiteral("Rotate the desktop orientation on this output"),
+      rots, std::clamp(monPtr->transform, 0, 3),
+      [be, monPtr](int t) {
+        be->applyMonitorConfig(*monPtr, monPtr->width, monPtr->height, monPtr->refreshRate, monPtr->scale, t);
+      },
+      IconId::Monitor);
+
+  auto posX = std::make_shared<int>(std::clamp(monPtr->x, -7680, 7680));
+  auto posY = std::make_shared<int>(std::clamp(monPtr->y, -7680, 7680));
+
+  auto* posGroup = makeGroup(root, QStringLiteral("Position"));
+  auto* xSpin = lerp::kit::ui::SpinRow(QStringLiteral("X Position"))
+                    .subtitle(QStringLiteral("Horizontal logical offset in the desktop workspace"))
+                    .range(-7680, 7680)
+                    .step(10)
+                    .decimals(0)
+                    .unitSuffix(QStringLiteral(" px"))
+                    .value(static_cast<double>(*posX))
+                    .onValueChanged([posX](double v) { *posX = static_cast<int>(std::lround(v)); })
+                    .get();
+  posGroup->addRow(xSpin);
+
+  auto* ySpin = lerp::kit::ui::SpinRow(QStringLiteral("Y Position"))
+                    .subtitle(QStringLiteral("Vertical logical offset in the desktop workspace"))
+                    .range(-7680, 7680)
+                    .step(10)
+                    .decimals(0)
+                    .unitSuffix(QStringLiteral(" px"))
+                    .value(static_cast<double>(*posY))
+                    .onValueChanged([posY](double v) { *posY = static_cast<int>(std::lround(v)); })
+                    .get();
+  posGroup->addRow(ySpin);
+
+  addActionRow(
+      posGroup, QStringLiteral("Workspace coordinates"),
+      QStringLiteral("Apply the updated X and Y coordinates for this display"),
+      makeActionButton(
+          QStringLiteral("Apply Position"), ButtonVariant::Primary,
+          [be, monPtr, posX, posY]() {
+            be->applyMonitorConfig(*monPtr, monPtr->width, monPtr->height, monPtr->refreshRate,
+                                   monPtr->scale, monPtr->transform, *posX, *posY,
+                                   monPtr->vrr, monPtr->bitdepth, monPtr->disabled, monPtr->mirror);
+          },
+          Tokens::ControlSize::Sm));
 
   auto* g2 = makeGroup(root, QStringLiteral("Output Specifications"));
-  addValueRow(g2, QStringLiteral("Connector"), m.name);
-  addValueRow(g2, QStringLiteral("Model"), shortDisplayTitle(m));
-  addValueRow(g2, QStringLiteral("Native resolution"), QStringLiteral("%1 × %2").arg(m.width).arg(m.height));
-  addValueRow(g2, QStringLiteral("Refresh rate"), QStringLiteral("%1 Hz").arg(static_cast<int>(std::lround(m.refreshRate))));
-  addValueRow(g2, QStringLiteral("Scale factor"), QStringLiteral("%1%").arg(static_cast<int>(std::lround(m.scale * 100.0))));
-  addValueRow(g2, QStringLiteral("Coordinates"), QStringLiteral("(%1, %2)").arg(m.x).arg(m.y));
+  addValueRow(g2, QStringLiteral("Connector"), monPtr->name);
+  addValueRow(g2, QStringLiteral("Model"), shortDisplayTitle(*monPtr));
+  addValueRow(g2, QStringLiteral("Native resolution"),
+              QStringLiteral("%1 × %2").arg(monPtr->width).arg(monPtr->height));
+  addValueRow(g2, QStringLiteral("Refresh rate"),
+              QStringLiteral("%1 Hz").arg(static_cast<int>(std::lround(monPtr->refreshRate))));
+  addValueRow(g2, QStringLiteral("Scale factor"),
+              QStringLiteral("%1%").arg(static_cast<int>(std::lround(monPtr->scale * 100.0))));
+
+  QPointer<ComboRow> safeRot(rotCombo);
+  QPointer<SpinRow> safeX(xSpin);
+  QPointer<SpinRow> safeY(ySpin);
+  QObject::connect(be, &SettingsBackend::monitorsReady, ctx.pageScope,
+                   [be, targetName, monPtr, posX, posY, safeRot, safeX, safeY]() {
+                     for (const auto& live : be->monitors()) {
+                       if (live.name != targetName) continue;
+                       *monPtr = live;
+                       *posX = std::clamp(live.x, -7680, 7680);
+                       *posY = std::clamp(live.y, -7680, 7680);
+                       if (safeRot) safeRot->setSelectedIndex(std::clamp(live.transform, 0, 3));
+                       if (safeX) safeX->setValue(static_cast<double>(*posX));
+                       if (safeY) safeY->setValue(static_cast<double>(*posY));
+                       break;
+                     }
+                   });
 }
 
 // Sound Page
