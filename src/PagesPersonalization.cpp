@@ -1504,8 +1504,12 @@ void buildControlCenterPage(FlexItem* root, PageContext& ctx) {
 
 // Spotlight Page
 void buildSpotlightPage(FlexItem* root, PageContext& ctx) {
-  auto& s = ctx.backend->settings();
+  auto* be = ctx.backend;
+  auto& s = be->settings();
   auto& sp = s.spotlight();
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
   auto* g1 = makeGroup(root, QStringLiteral("Spotlight Search"));
   g1->addRow(
       lerp::kit::ui::SwitchRow(QStringLiteral("Enable Spotlight"))
@@ -1517,34 +1521,96 @@ void buildSpotlightPage(FlexItem* root, PageContext& ctx) {
       lerp::kit::ui::SwitchRow(QStringLiteral("Show in Menu Bar"))
           .bindChecked(SettingsCore::bind(s.bar().showSearch, ctx.pageScope))
           .get());
+  addNavRow(g1, QStringLiteral("Search Locations"),
+            QStringLiteral("Folders searched by Spotlight"), {},
+            IconId::Folder, [nav = ctx.navigate]() {
+              if (nav) nav(QStringLiteral("spotlight-locations"), {});
+            });
 
-  auto* g2 = makeGroup(root, QStringLiteral("Search Sources"));
-  g2->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Applications"))
-          .subtitle(QStringLiteral("Installed desktop apps and pinned commands"))
-          .bindChecked(SettingsCore::bind(sp.spotlightApps, ctx.pageScope))
-          .get());
-  g2->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Files & Folders"))
-          .bindChecked(SettingsCore::bind(sp.spotlightFiles, ctx.pageScope))
-          .get());
-  g2->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Open Windows"))
-          .bindChecked(SettingsCore::bind(sp.spotlightWindows, ctx.pageScope))
-          .get());
-  g2->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Calculator & Conversions"))
-          .bindChecked(SettingsCore::bind(sp.spotlightCalc, ctx.pageScope))
-          .get());
-  g2->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("System Actions"))
-          .subtitle(QStringLiteral("Lock, sleep, theme toggles, and shell commands"))
-          .bindChecked(SettingsCore::bind(sp.spotlightActions, ctx.pageScope))
-          .get());
-  g2->addRow(
-      lerp::kit::ui::SwitchRow(QStringLiteral("Web Search"))
-          .bindChecked(SettingsCore::bind(sp.spotlightWeb, ctx.pageScope))
-          .get());
+  struct ProviderSpec {
+    QString id;
+    QString title;
+    QString subtitle;
+    SettingsCore::Setting<bool>* setting;
+  };
+  const std::vector<ProviderSpec> kProviders = {
+      {QStringLiteral("apps"), QStringLiteral("Applications"),
+       QStringLiteral("Installed desktop apps and pinned commands"), &sp.spotlightApps},
+      {QStringLiteral("files"), QStringLiteral("Files & Folders"),
+       QStringLiteral("Documents, media, and indexed folders"), &sp.spotlightFiles},
+      {QStringLiteral("windows"), QStringLiteral("Open Windows"), {}, &sp.spotlightWindows},
+      {QStringLiteral("calc"), QStringLiteral("Calculator & Conversions"), {}, &sp.spotlightCalc},
+      {QStringLiteral("actions"), QStringLiteral("System Actions"),
+       QStringLiteral("Lock, sleep, theme toggles, and shell commands"), &sp.spotlightActions},
+      {QStringLiteral("web"), QStringLiteral("Web Search"), {}, &sp.spotlightWeb},
+  };
+
+  auto canonicalOrder = [kProviders](const QStringList& raw) {
+    QStringList out;
+    for (const QString& item : raw) {
+      const QString key = item.trimmed().toLower();
+      const bool known = std::any_of(kProviders.begin(), kProviders.end(),
+                                     [&key](const ProviderSpec& p) { return p.id == key; });
+      if (known && !out.contains(key)) out.append(key);
+    }
+    for (const auto& p : kProviders) {
+      if (!out.contains(p.id)) out.append(p.id);
+    }
+    return out;
+  };
+
+  auto* g2 = makeGroup(root, QStringLiteral("Search Sources"), nullptr,
+                       QStringLiteral("Toggle and prioritize how Spotlight ranks result categories"));
+  QPointer<PreferencesGroup> safeSourcesGroup(g2);
+
+  auto rebuildSources = std::make_shared<std::function<void()>>();
+  *rebuildSources = [safeSourcesGroup, safeBe, kProviders, canonicalOrder]() {
+    auto* grp = safeSourcesGroup.data();
+    auto* rawBe = safeBe.data();
+    if (!grp || !rawBe) return;
+    grp->clearRows();
+    const QStringList order = canonicalOrder(rawBe->settings().spotlight().providerOrder.get());
+    const int count = static_cast<int>(order.size());
+
+    for (int i = 0; i < count; ++i) {
+      const QString id = order[i];
+      const auto it = std::find_if(kProviders.begin(), kProviders.end(),
+                                   [&id](const ProviderSpec& p) { return p.id == id; });
+      if (it == kProviders.end()) continue;
+
+      auto* row = lerp::kit::ui::ActionRow(it->title)
+                      .also([&it](ActionRow* r) {
+                        if (!it->subtitle.isEmpty()) r->setSubtitle(it->subtitle);
+                      })
+                      .get();
+
+      auto* suffix = makeReorderSuffix(
+          i, count,
+          [safeBe, i, canonicalOrder](int delta) {
+            auto* b = safeBe.data();
+            if (!b) return;
+            auto& po = b->settings().spotlight().providerOrder;
+            QStringList cur = canonicalOrder(po.get());
+            const int target = i + delta;
+            if (i < 0 || i >= cur.size() || target < 0 || target >= cur.size()) return;
+            cur.swapItemsAt(i, target);
+            po.set(cur);
+          },
+          {}, /*canRemove=*/false);
+      auto* toggle = lerp::kit::ui::Switch()
+                         .bindChecked(SettingsCore::bind(*it->setting, row))
+                         .get();
+      suffix->addChild(toggle, 0.0);
+      row->addSuffix(suffix);
+      grp->addRow(row);
+    }
+    relayoutAncestors(grp);
+  };
+
+  sp.providerOrder.observe(ctx.pageScope, [safeScope, rebuildSources](const QStringList&) {
+    if (safeScope) QTimer::singleShot(0, safeScope, [rebuildSources]() { (*rebuildSources)(); });
+  }, false);
+  (*rebuildSources)();
 
   auto* g3 = makeGroup(root, QStringLiteral("Clipboard & Emoji"));
   g3->addRow(
@@ -1557,10 +1623,89 @@ void buildSpotlightPage(FlexItem* root, PageContext& ctx) {
           .bindChecked(SettingsCore::bind(sp.clipAutoPaste, ctx.pageScope))
           .get());
   addActionRow(g3, QStringLiteral("Clear recent emoji history"), {},
-               makeActionButton(QStringLiteral("Clear"), ButtonVariant::Utility, [&sp, toast = ctx.showToast]() {
-                 sp.emojiRecent.set({});
+               makeActionButton(QStringLiteral("Clear"), ButtonVariant::Utility, [safeBe, toast = ctx.showToast]() {
+                 auto* rawBe = safeBe.data();
+                 if (!rawBe) return;
+                 rawBe->settings().spotlight().emojiRecent.set({});
                  if (toast) toast(QStringLiteral("Recent emoji history cleared"));
                }, Tokens::ControlSize::Sm));
+}
+
+void buildSpotlightLocationsPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto& locations = be->settings().spotlight().searchLocations;
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  auto* addFolderBtn = makeActionButton(
+      QStringLiteral("+ Add Folder…"), ButtonVariant::Utility,
+      [safeWin, safeBe, toast = ctx.showToast]() {
+        if (!safeWin || !safeBe) return;
+        FileChooserSpec spec;
+        spec.mode = FileChooserMode::OpenFolder;
+        spec.title = QStringLiteral("Add Spotlight Search Location");
+        spec.acceptLabel = QStringLiteral("Add Folder");
+        spec.currentFolder = QDir::homePath();
+        spec.onAccept = [safeBe, toast](const QStringList& paths) {
+          auto* rawBe = safeBe.data();
+          if (!rawBe || paths.isEmpty()) return;
+          const QString dir = QDir::cleanPath(paths.first().trimmed());
+          if (dir.isEmpty()) return;
+          auto& locs = rawBe->settings().spotlight().searchLocations;
+          QStringList cur = locs.get();
+          if (cur.contains(dir)) {
+            if (toast) toast(QStringLiteral("Folder is already in Search Locations"));
+            return;
+          }
+          cur.append(dir);
+          locs.set(cur);
+        };
+        showFileChooser(safeWin, spec);
+      },
+      Tokens::ControlSize::Sm);
+
+  auto* locGroup = makeGroup(root, {}, addFolderBtn,
+                             QStringLiteral("Choose folders indexed by Spotlight file search"));
+  QPointer<PreferencesGroup> safeLocGroup(locGroup);
+
+  auto rebuildLocations = std::make_shared<std::function<void()>>();
+  *rebuildLocations = [safeLocGroup, safeBe]() {
+    auto* grp = safeLocGroup.data();
+    auto* rawBe = safeBe.data();
+    if (!grp || !rawBe) return;
+    grp->clearRows();
+    const QStringList dirs = rawBe->settings().spotlight().searchLocations.get();
+    if (dirs.isEmpty()) {
+      addEmptyStatusRow(
+          grp, IconId::Folder, QStringLiteral("Default Home Indexing Active"),
+          QStringLiteral("When no custom folders are listed, Spotlight automatically indexes your Home folder. Add folders above to customize search scope."));
+      relayoutAncestors(grp);
+      return;
+    }
+    for (const QString& dir : dirs) {
+      const QString base = QFileInfo(dir).fileName();
+      addActionRow(
+          grp, base.isEmpty() ? dir : base, dir,
+          makeActionButton(QStringLiteral("Remove"), ButtonVariant::Utility,
+                           [safeBe, dir]() {
+                             auto* b = safeBe.data();
+                             if (!b) return;
+                             auto& locs = b->settings().spotlight().searchLocations;
+                             QStringList cur = locs.get();
+                             cur.removeAll(dir);
+                             locs.set(cur);
+                           },
+                           Tokens::ControlSize::Sm),
+          IconId::Folder);
+    }
+    relayoutAncestors(grp);
+  };
+
+  locations.observe(ctx.pageScope, [safeScope, rebuildLocations](const QStringList&) {
+    if (safeScope) QTimer::singleShot(0, safeScope, [rebuildLocations]() { (*rebuildLocations)(); });
+  }, false);
+  (*rebuildLocations)();
 }
 
 } // namespace lerp::settings
