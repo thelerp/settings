@@ -555,13 +555,30 @@ void buildPrivacyPage(FlexItem* root, PageContext& ctx) {
   auto* sec = ctx.backend->security();
   auto* fw = ctx.backend->firewall();
 
-  auto* g1 = makeGroup(root, QStringLiteral("Platform Security"));
-  auto* luksVal = addValueRow(g1, QStringLiteral("Disk encryption (LUKS)"), QStringLiteral("Checking…"), {}, IconId::Lock);
-  auto* sbVal = addValueRow(g1, QStringLiteral("UEFI Secure Boot"), QStringLiteral("Checking…"), {}, IconId::Shield);
-  auto* fwVal = addValueRow(g1, QStringLiteral("System Firewall"), QStringLiteral("Checking…"), {}, IconId::ShieldLock);
+  auto* secGroup = makeGroup(root, QStringLiteral("Platform Security"));
+  auto luksPill = makeSemanticPill(QStringLiteral("Checking…"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+  auto sbPill = makeSemanticPill(QStringLiteral("Checking…"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+  auto fwPill = makeSemanticPill(QStringLiteral("Checking…"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
 
-  auto* g2 = makeGroup(root, QStringLiteral("Portal App Permissions"));
-  addLoadingRow(g2, QStringLiteral("Reading xdg-desktop-portal permissions…"));
+  auto* luksRow = addActionRow(secGroup, QStringLiteral("Disk Encryption (LUKS)"),
+                               QStringLiteral("Full-disk encryption for system storage"),
+                               luksPill.pill, IconId::Lock);
+  auto* sbRow = addActionRow(secGroup, QStringLiteral("UEFI Secure Boot"),
+                             QStringLiteral("Verify signed bootloaders and kernel images"),
+                             sbPill.pill, IconId::Shield);
+  auto* fwRow = addActionRow(secGroup, QStringLiteral("System Firewall"),
+                             QStringLiteral("Filter incoming network connections"),
+                             fwPill.pill, IconId::ShieldLock);
+
+  auto* histGroup = makeGroup(root, QStringLiteral("Data & Cleanup"));
+  addNavRow(histGroup, QStringLiteral("File History & Trash"),
+            QStringLiteral("Manage recent files, trash, and temporary files"), {},
+            IconId::Trash, [nav = ctx.navigate]() {
+              if (nav) nav(QStringLiteral("privacy-history"), {});
+            });
+
+  auto* permGroup = makeGroup(root, QStringLiteral("Portal App Permissions"));
+  addLoadingRow(permGroup, QStringLiteral("Reading xdg-desktop-portal permissions…"));
 
   auto* emptyPermMsg = lerp::kit::ui::InlineMessage(
                            QStringLiteral("Sandboxed applications prompt before accessing camera, microphone, or location."))
@@ -574,49 +591,308 @@ void buildPrivacyPage(FlexItem* root, PageContext& ctx) {
                            .get();
   root->addChild(emptyPermMsg, 0.0);
 
+  QPointer<ActionRow> safeLuksRow(luksRow);
+  QPointer<ActionRow> safeSbRow(sbRow);
+  QPointer<ActionRow> safeFwRow(fwRow);
+  QPointer<PreferencesGroup> safePermGroup(permGroup);
+  QPointer<InlineMessage> safeEmptyPerm(emptyPermMsg);
+  QPointer<SecurityBridge> safeSec(sec);
+  QPointer<FirewallBridge> safeFw(fw);
+
   QObject::connect(sec, &SecurityBridge::privacyReady, ctx.pageScope,
-                   [luksVal, sbVal, g2, emptyPermMsg, sec](const QVariantMap& info) {
+                   [luksPill, safeLuksRow, sbPill, safeSbRow,
+                    safePermGroup, safeEmptyPerm, safeSec](const QVariantMap& info) {
                      const bool luks = info.value(QStringLiteral("luks"),
                                                   info.value(QStringLiteral("luksEncrypted"), false)).toBool();
-                     luksVal->setText(luks ? QStringLiteral("Encrypted") : QStringLiteral("Not detected"));
-                     const QString sb = info.value(QStringLiteral("sbState"),
-                                                   info.value(QStringLiteral("secureBoot"), QStringLiteral("Unknown"))).toString();
-                     sbVal->setText(sb.isEmpty() ? QStringLiteral("Unknown") : sb);
+                     updateSemanticPill(luksPill,
+                                        luks ? QStringLiteral("Encrypted") : QStringLiteral("Not encrypted"),
+                                        ColorRole::SurfaceHigh,
+                                        luks ? ColorRole::Success : ColorRole::Warning);
+                     if (safeLuksRow) {
+                       safeLuksRow->setSubtitle(
+                           luks ? QStringLiteral("Encrypted LUKS volume detected")
+                                : QStringLiteral("No encrypted LUKS storage detected"));
+                     }
 
-                     g2->clearRows();
+                     const QString sbRaw = info.value(QStringLiteral("sbState"),
+                                                      info.value(QStringLiteral("secureBoot"),
+                                                                 QStringLiteral("unknown"))).toString().trimmed();
+                     const QString sbLower = sbRaw.toLower();
+                     if (sbLower == QLatin1String("enabled")) {
+                       updateSemanticPill(sbPill, QStringLiteral("Enabled"), ColorRole::SurfaceHigh, ColorRole::Success);
+                       if (safeSbRow) safeSbRow->setSubtitle(QStringLiteral("Firmware verifies signed boot images"));
+                     } else if (sbLower == QLatin1String("disabled")) {
+                       updateSemanticPill(sbPill, QStringLiteral("Disabled"), ColorRole::SurfaceHigh, ColorRole::Warning);
+                       if (safeSbRow) safeSbRow->setSubtitle(QStringLiteral("Secure Boot is currently disabled in firmware"));
+                     } else {
+                       updateSemanticPill(sbPill, QStringLiteral("Unknown"), ColorRole::SurfaceHigh, ColorRole::TextMuted);
+                       if (safeSbRow) safeSbRow->setSubtitle(QStringLiteral("Unable to determine UEFI Secure Boot state"));
+                     }
+
+                     if (!safePermGroup || !safeEmptyPerm) return;
+                     safePermGroup->clearRows();
                      const QVariantList perms = info.value(QStringLiteral("permissions")).toList();
                      if (perms.isEmpty()) {
-                       g2->setVisibleInLayout(false);
-                       emptyPermMsg->setRevealed(true);
+                       safePermGroup->setVisibleInLayout(false);
+                       safeEmptyPerm->setRevealed(true);
+                       relayoutAncestors(safeEmptyPerm);
                        return;
                      }
-                     g2->setVisibleInLayout(true);
-                     emptyPermMsg->setRevealed(false);
+                     safePermGroup->setVisibleInLayout(true);
+                     safeEmptyPerm->setRevealed(false);
                      for (const QVariant& v : perms) {
                        const QVariantMap p = v.toMap();
                        const QString appId = p.value(QStringLiteral("appId")).toString();
                        const QString cat = p.value(QStringLiteral("category")).toString();
                        const QString table = p.value(QStringLiteral("table")).toString();
                        const QString permId = p.value(QStringLiteral("permId")).toString();
-                       addActionRow(g2, appId, cat,
+                       addActionRow(safePermGroup, appId, cat,
                                     makeActionButton(QStringLiteral("Revoke"), ButtonVariant::Utility,
-                                                     [sec, table, permId, appId]() {
-                                                       sec->revokePortalPermission(table, permId, appId);
+                                                     [safeSec, table, permId, appId]() {
+                                                       if (safeSec) safeSec->revokePortalPermission(table, permId, appId);
                                                      },
                                                      Tokens::ControlSize::Sm),
                                     IconId::Shield);
                      }
                    });
 
-  QObject::connect(fw, &FirewallBridge::firewallReady, ctx.pageScope, [fwVal](const QVariantMap& info) {
-    const bool active = info.value(QStringLiteral("active")).toBool();
-    const QString be = info.value(QStringLiteral("backend")).toString();
-    fwVal->setText(active ? (be.isEmpty() ? QStringLiteral("Active") : QStringLiteral("Active (%1)").arg(be))
-                          : QStringLiteral("Inactive"));
+  QObject::connect(sec, &SecurityBridge::privacyChanged, ctx.pageScope, [safeSec]() {
+    if (safeSec) safeSec->refreshPrivacy();
+  });
+
+  QObject::connect(fw, &FirewallBridge::firewallReady, ctx.pageScope,
+                   [fwPill, safeFwRow](const QVariantMap& info) {
+                     const bool active = info.value(QStringLiteral("active")).toBool();
+                     const QString backend = info.value(QStringLiteral("backend")).toString().trimmed();
+                     const QString pillText = active
+                                                  ? (backend.isEmpty() ? QStringLiteral("Active")
+                                                                       : QStringLiteral("Active (%1)").arg(backend))
+                                                  : QStringLiteral("Inactive");
+                     updateSemanticPill(fwPill, pillText, ColorRole::SurfaceHigh,
+                                        active ? ColorRole::Success : ColorRole::Warning);
+                     if (safeFwRow) {
+                       safeFwRow->setSubtitle(
+                           active ? QStringLiteral("Incoming traffic is protected by %1")
+                                        .arg(backend.isEmpty() ? QStringLiteral("system firewall") : backend)
+                                  : QStringLiteral("Firewall is inactive or not configured"));
+                     }
+                   });
+
+  QObject::connect(fw, &FirewallBridge::firewallChanged, ctx.pageScope, [safeFw]() {
+    if (safeFw) safeFw->refreshFirewall();
   });
 
   sec->refreshPrivacy();
   fw->refreshFirewall();
+}
+
+// File History & Trash Sub-Page
+void buildPrivacyHistoryPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  auto& sys = be->settings().system();
+
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<QObject> safeScope(ctx.pageScope);
+
+  auto* histGroup = makeGroup(root, QStringLiteral("File History"));
+  histGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Record File History"))
+          .subtitle(QStringLiteral("Remember recently opened files for quick access"))
+          .icon(IconId::History, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(sys.fileHistoryEnabled, ctx.pageScope))
+          .get());
+
+  const std::vector<QString> histLabels = {
+      QStringLiteral("Forever"), QStringLiteral("30 days"),
+      QStringLiteral("7 days"), QStringLiteral("1 day"),
+  };
+  const std::vector<int> histDays = {0, 30, 7, 1};
+  auto findDayIdx = [](const std::vector<int>& vals, int cur) {
+    for (int i = 0; i < static_cast<int>(vals.size()); ++i) {
+      if (vals[static_cast<std::size_t>(i)] == cur) return i;
+    }
+    return 0;
+  };
+  auto* keepCombo = addComboRow(histGroup, QStringLiteral("Keep History For"),
+                                QStringLiteral("Automatically expire older entries from recent files"),
+                                histLabels, findDayIdx(histDays, sys.fileHistoryDays.get()),
+                                [&sys, histDays](int i) {
+                                  if (i >= 0 && i < static_cast<int>(histDays.size())) {
+                                    sys.fileHistoryDays.set(histDays[static_cast<std::size_t>(i)]);
+                                  }
+                                },
+                                IconId::Clock);
+  keepCombo->setEnabled(sys.fileHistoryEnabled.get());
+
+  QPointer<ComboRow> safeKeepCombo(keepCombo);
+  sys.fileHistoryEnabled.observe(ctx.pageScope, [safeKeepCombo](bool on) {
+    if (safeKeepCombo) safeKeepCombo->setEnabled(on);
+  });
+  sys.fileHistoryDays.observe(ctx.pageScope, [safeKeepCombo, histDays, findDayIdx](int days) {
+    if (safeKeepCombo) safeKeepCombo->setSelectedIndex(findDayIdx(histDays, days));
+  });
+
+  ButtonRow* clearHistBtn = nullptr;
+  ButtonRow* emptyTrashBtn = nullptr;
+  ButtonRow* deleteTempBtn = nullptr;
+  auto summaryState = std::make_shared<QVariantMap>();
+
+  auto refreshSummary = std::make_shared<std::function<void()>>();
+
+  clearHistBtn = addButtonRow(
+      histGroup, QStringLiteral("Clear File History…"), RowTone::Destructive,
+      [safeWin, safeBe, safeScope, summaryState, refreshSummary, toast = ctx.showToast]() {
+        if (!safeWin || !safeBe) return;
+        const int recent = summaryState->value(QStringLiteral("recentCount")).toInt();
+        showDestructiveConfirmDialog(
+            safeWin, IconId::History, QStringLiteral("Clear File History?"),
+            recent > 0
+                ? QStringLiteral("Remove %1 recorded recent file %2. Your actual files will not be deleted.")
+                      .arg(recent)
+                      .arg(recent == 1 ? QStringLiteral("entry") : QStringLiteral("entries"))
+                : QStringLiteral("Clear the list of recently opened files. Your actual files will not be deleted."),
+            QStringLiteral("Clear History"),
+            [safeBe, safeScope, safeWin, refreshSummary, toast]() {
+              if (!safeBe) return;
+              safeBe->clearFileHistoryAsync([safeScope, safeWin, refreshSummary, toast](bool ok) {
+                if (safeScope && *refreshSummary) (*refreshSummary)();
+                if (safeWin && toast) {
+                  toast(ok ? QStringLiteral("File history cleared")
+                           : QStringLiteral("Could not clear file history"));
+                }
+              });
+            });
+      },
+      IconId::Trash);
+
+  auto* trashGroup = makeGroup(root, QStringLiteral("Trash & Temporary Files"));
+  trashGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Automatically Empty Trash"))
+          .subtitle(QStringLiteral("Remove trashed items older than the deletion period"))
+          .icon(IconId::Trash, ColorRole::TextMuted)
+          .bindChecked(SettingsCore::bind(sys.autoEmptyTrash, ctx.pageScope))
+          .get());
+  trashGroup->addRow(
+      lerp::kit::ui::SwitchRow(QStringLiteral("Automatically Delete Temporary Files"))
+          .subtitle(QStringLiteral("Clean up cached thumbnails and temporary data automatically"))
+          .bindChecked(SettingsCore::bind(sys.autoDeleteTemp, ctx.pageScope))
+          .get());
+
+  const std::vector<QString> periodLabels = {
+      QStringLiteral("7 days"), QStringLiteral("14 days"), QStringLiteral("30 days"),
+      QStringLiteral("60 days"), QStringLiteral("90 days"),
+  };
+  const std::vector<int> periodDays = {7, 14, 30, 60, 90};
+  auto* periodCombo = addComboRow(trashGroup, QStringLiteral("Automatic Deletion Period"),
+                                  QStringLiteral("Age after which trash and temporary files are removed"),
+                                  periodLabels, findDayIdx(periodDays, sys.autoDeleteDays.get()),
+                                  [&sys, periodDays](int i) {
+                                    if (i >= 0 && i < static_cast<int>(periodDays.size())) {
+                                      sys.autoDeleteDays.set(periodDays[static_cast<std::size_t>(i)]);
+                                    }
+                                  },
+                                  IconId::Clock);
+  QPointer<ComboRow> safePeriodCombo(periodCombo);
+  sys.autoDeleteDays.observe(ctx.pageScope, [safePeriodCombo, periodDays, findDayIdx](int days) {
+    if (safePeriodCombo) safePeriodCombo->setSelectedIndex(findDayIdx(periodDays, days));
+  });
+
+  emptyTrashBtn = addButtonRow(
+      trashGroup, QStringLiteral("Empty Trash…"), RowTone::Destructive,
+      [safeWin, safeBe, safeScope, summaryState, refreshSummary, toast = ctx.showToast]() {
+        if (!safeWin || !safeBe) return;
+        const int count = summaryState->value(QStringLiteral("trashCount")).toInt();
+        const qint64 bytes = summaryState->value(QStringLiteral("trashBytes")).toLongLong();
+        showDestructiveConfirmDialog(
+            safeWin, IconId::Trash, QStringLiteral("Empty Trash?"),
+            count > 0
+                ? QStringLiteral("Permanently delete %1 %2 (%3) in Trash. This cannot be undone.")
+                      .arg(count)
+                      .arg(count == 1 ? QStringLiteral("item") : QStringLiteral("items"),
+                           formatByteSize(bytes))
+                : QStringLiteral("Permanently delete all items in Trash. This cannot be undone."),
+            QStringLiteral("Empty Trash"),
+            [safeBe, safeScope, safeWin, refreshSummary, toast]() {
+              if (!safeBe) return;
+              safeBe->emptyTrashAsync([safeScope, safeWin, refreshSummary, toast](bool ok) {
+                if (safeScope && *refreshSummary) (*refreshSummary)();
+                if (safeWin && toast) {
+                  toast(ok ? QStringLiteral("Trash emptied")
+                           : QStringLiteral("Could not empty trash"));
+                }
+              });
+            });
+      },
+      IconId::Trash);
+
+  deleteTempBtn = addButtonRow(
+      trashGroup, QStringLiteral("Delete Temporary Files…"), RowTone::Destructive,
+      [safeWin, safeBe, safeScope, summaryState, refreshSummary, toast = ctx.showToast]() {
+        if (!safeWin || !safeBe) return;
+        const int tempCount = summaryState->value(QStringLiteral("tempCount")).toInt();
+        showDestructiveConfirmDialog(
+            safeWin, IconId::Trash, QStringLiteral("Delete Temporary Files?"),
+            tempCount > 0
+                ? QStringLiteral("Remove %1 cached temporary %2. Thumbnails will be regenerated as needed.")
+                      .arg(tempCount)
+                      .arg(tempCount == 1 ? QStringLiteral("file") : QStringLiteral("files"))
+                : QStringLiteral("Remove cached temporary files and thumbnails."),
+            QStringLiteral("Delete Files"),
+            [safeBe, safeScope, safeWin, refreshSummary, toast]() {
+              if (!safeBe) return;
+              safeBe->deleteTempFilesAsync([safeScope, safeWin, refreshSummary, toast](bool ok, int removed) {
+                if (safeScope && *refreshSummary) (*refreshSummary)();
+                if (safeWin && toast) {
+                  toast(ok ? QStringLiteral("Deleted %1 temporary %2")
+                                 .arg(removed)
+                                 .arg(removed == 1 ? QStringLiteral("file") : QStringLiteral("files"))
+                           : QStringLiteral("Could not delete temporary files"));
+                }
+              });
+            });
+      },
+      IconId::Trash);
+
+  QPointer<ButtonRow> safeClearBtn(clearHistBtn);
+  QPointer<ButtonRow> safeTrashBtn(emptyTrashBtn);
+  QPointer<ButtonRow> safeTempBtn(deleteTempBtn);
+
+  *refreshSummary = [safeBe, safeScope, summaryState, safeClearBtn, safeTrashBtn, safeTempBtn]() {
+    if (!safeBe || !safeScope) return;
+    safeBe->privacyStorageSummaryAsync(
+        [safeScope, summaryState, safeClearBtn, safeTrashBtn, safeTempBtn](const QVariantMap& summary) {
+          if (!safeScope) return;
+          *summaryState = summary;
+          const int recent = summaryState->value(QStringLiteral("recentCount")).toInt();
+          const int trash = summaryState->value(QStringLiteral("trashCount")).toInt();
+          const qint64 trashBytes = summaryState->value(QStringLiteral("trashBytes")).toLongLong();
+          const int temp = summaryState->value(QStringLiteral("tempCount")).toInt();
+
+          if (safeClearBtn) {
+            safeClearBtn->setTitle(recent > 0
+                                       ? QStringLiteral("Clear File History (%1)…").arg(recent)
+                                       : QStringLiteral("Clear File History…"));
+          }
+          if (safeTrashBtn) {
+            if (trash > 0) {
+              safeTrashBtn->setTitle(QStringLiteral("Empty Trash (%1 %2 · %3)…")
+                                         .arg(trash)
+                                         .arg(trash == 1 ? QStringLiteral("item") : QStringLiteral("items"),
+                                              formatByteSize(trashBytes)));
+            } else {
+              safeTrashBtn->setTitle(QStringLiteral("Empty Trash (0 items)…"));
+            }
+          }
+          if (safeTempBtn) {
+            safeTempBtn->setTitle(temp > 0
+                                      ? QStringLiteral("Delete Temporary Files (%1)…").arg(temp)
+                                      : QStringLiteral("Delete Temporary Files…"));
+          }
+        });
+  };
+
+  (*refreshSummary)();
 }
 
 // Users & Password Page
