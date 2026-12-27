@@ -699,22 +699,23 @@ IconId wifiIconForStrength(int strength) {
 // Wi-Fi Page
 void buildWifiPage(FlexItem* root, PageContext& ctx) {
   auto* nm = ctx.backend->network();
+  QPointer<NetworkBridge> safeNm(nm);
+  QPointer<Window> safeWin(ctx.win);
 
-  // Top Group: Wi-Fi power toggle
   auto* topGroup = makeGroup(root);
   auto hasDevicePtr = std::make_shared<bool>(false);
   auto* wifiRow = addSwitchRow(
       topGroup, QStringLiteral("Wi-Fi"), QStringLiteral("Turned off"), false, {}, IconId::Wifi);
-  wifiRow->setOnToggled([nm, wifiRow, hasDevicePtr, toast = ctx.showToast](bool on) {
+  QPointer<SwitchRow> safeWifiRow(wifiRow);
+  wifiRow->setOnToggled([safeNm, safeWifiRow, hasDevicePtr, safeWin, toast = ctx.showToast](bool on) {
     if (!*hasDevicePtr && on) {
-      wifiRow->setChecked(false);
-      if (toast) toast(QStringLiteral("No wireless adapter detected"));
+      if (safeWifiRow) safeWifiRow->setChecked(false);
+      if (safeWin && toast) toast(QStringLiteral("No wireless adapter detected"));
       return;
     }
-    nm->setWifiEnabled(on);
+    if (safeNm) safeNm->setWifiEnabled(on);
   });
 
-  // Active connection group (shown only when connected)
   auto* connGroup = makeGroup(root, QStringLiteral("Active Connection"));
   connGroup->setVisibleInLayout(false);
   auto* activeIpVal = addValueRow(connGroup, QStringLiteral("IP address"), QStringLiteral("Assigning…"));
@@ -731,45 +732,66 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
                         .get();
   addActionRow(connGroup, QStringLiteral("Connection"), {}, connRight);
 
-  // Disabled state card
   auto* offCard = makeStatusCard(
       root, IconId::WifiOff, QStringLiteral("Wi-Fi is turned off"),
       QStringLiteral("Enable wireless networking to discover and join nearby access points."),
       QStringLiteral("Turn on Wi-Fi"),
-      [nm, hasDevicePtr, toast = ctx.showToast]() {
+      [safeNm, hasDevicePtr, safeWin, toast = ctx.showToast]() {
         if (!*hasDevicePtr) {
-          if (toast) toast(QStringLiteral("No wireless adapter detected"));
+          if (safeWin && toast) toast(QStringLiteral("No wireless adapter detected"));
           return;
         }
-        nm->setWifiEnabled(true);
+        if (safeNm) safeNm->setWifiEnabled(true);
       });
 
-  // Available networks section
   auto scanAction = makeSpinnerAction(QStringLiteral("Scan"));
-  auto* availGroup = makeGroup(root, QStringLiteral("Available Networks"), scanAction.container);
+  auto* joinHiddenBtn = makeActionButton(
+      QStringLiteral("Join Hidden Network…"), ButtonVariant::Utility,
+      [ctx]() mutable { showHiddenWifiDialog(ctx); },
+      Tokens::ControlSize::Sm);
+  auto* availHeaderSuffix = lerp::kit::ui::HStack()
+                                .align(FlexAlign::Center)
+                                .spacing(Tokens::Space::Sm)
+                                .children(
+                                    lerp::kit::ui::Child(joinHiddenBtn, 0.0),
+                                    lerp::kit::ui::Child(scanAction.container, 0.0))
+                                .get();
+
+  auto* availGroup = makeGroup(root, QStringLiteral("Available Networks"), availHeaderSuffix);
   availGroup->setVisibleInLayout(false);
 
-  auto showApEmpty = [availGroup](const QString& text, bool loading = false) {
-    availGroup->clearRows();
+  QPointer<PreferencesGroup> safeAvailGroup(availGroup);
+  QPointer<PreferencesGroup> safeConnGroup(connGroup);
+  QPointer<Card> safeOffCard(offCard);
+  QPointer<Label> safeActiveIpVal(activeIpVal);
+  QPointer<Button> safeDetailsBtn(detailsBtn);
+  QPointer<Button> safeDiscBtn(discBtn);
+
+  auto showApEmpty = [safeAvailGroup](const QString& text, bool loading = false) {
+    if (!safeAvailGroup) return;
+    safeAvailGroup->clearRows();
     if (loading) {
-      addLoadingRow(availGroup, text);
+      addLoadingRow(safeAvailGroup, text);
     } else {
-      addEmptyStatusRow(availGroup, IconId::Wifi, text);
+      addEmptyStatusRow(safeAvailGroup, IconId::Wifi, text);
     }
   };
   showApEmpty(QStringLiteral("No wireless networks found"));
 
-  scanAction.button->setOnClick([nm, scanAction, showApEmpty]() {
+  scanAction.button->setOnClick([safeNm, scanAction, showApEmpty]() {
     scanAction.setBusy(true, QStringLiteral("Scanning…"), QStringLiteral("Scan"), false);
     showApEmpty(QStringLiteral("Scanning for networks…"), true);
-    nm->requestWifiScan();
-    nm->refreshWifiAccessPoints();
+    if (safeNm) {
+      safeNm->requestWifiScan();
+      safeNm->refreshWifiAccessPoints();
+    }
   });
 
   auto activeSsidPtr = std::make_shared<QString>();
   QObject::connect(nm, &NetworkBridge::wifiStateInfoReady, ctx.pageScope,
-                   [wifiRow, hasDevicePtr, activeSsidPtr, offCard, availGroup, connGroup,
-                    detailsBtn, discBtn, nm, nav = ctx.navigate](const lerp::core::WifiStateInfo& st) {
+                   [safeWifiRow, hasDevicePtr, activeSsidPtr, safeOffCard, safeAvailGroup,
+                    safeConnGroup, safeDetailsBtn, safeDiscBtn, safeNm, nav = ctx.navigate](
+                       const lerp::core::WifiStateInfo& st) {
                      const bool hasDev = !st.device.isEmpty();
                      *hasDevicePtr = hasDev;
                      const bool enabled = hasDev && st.enabled;
@@ -777,46 +799,55 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
                      const bool connected = enabled && !ssid.isEmpty();
                      *activeSsidPtr = connected ? ssid : QString();
 
-                     wifiRow->setChecked(enabled);
-                     wifiRow->setSubtitle(connected
-                                              ? QStringLiteral("Connected to %1").arg(ssid)
-                                              : (enabled ? QStringLiteral("Ready to connect")
-                                                         : QStringLiteral("Turned off")));
-
-                     connGroup->setVisibleInLayout(connected);
-                     if (connected) {
-                       nm->refreshWifiDetails(ssid);
-                       detailsBtn->setOnClick([nav, ssid]() {
-                         QVariantMap p;
-                         p.insert(QStringLiteral("ssid"), ssid);
-                         nav(QStringLiteral("wifi-details"), p);
-                       });
-                       const QString& uuid = st.activeUuid;
-                       discBtn->setOnClick([nm, id = uuid.isEmpty() ? ssid : uuid]() {
-                         nm->activateConnection(id, false);
-                       });
+                     if (safeWifiRow) {
+                       safeWifiRow->setChecked(enabled);
+                       safeWifiRow->setSubtitle(connected
+                                                    ? QStringLiteral("Connected to %1").arg(ssid)
+                                                    : (enabled ? QStringLiteral("Ready to connect")
+                                                               : QStringLiteral("Turned off")));
                      }
 
-                     offCard->setVisibleInLayout(!enabled);
-                     availGroup->setVisibleInLayout(enabled);
+                     if (safeConnGroup) safeConnGroup->setVisibleInLayout(connected);
+                     if (connected) {
+                       if (safeNm) safeNm->refreshWifiDetails(ssid);
+                       const QString uuid = st.activeUuid;
+                       if (safeDetailsBtn) {
+                         safeDetailsBtn->setOnClick([nav, ssid, uuid]() {
+                           QVariantMap p;
+                           p.insert(QStringLiteral("ssid"), ssid);
+                           if (!uuid.isEmpty()) p.insert(QStringLiteral("uuid"), uuid);
+                           nav(QStringLiteral("wifi-details"), p);
+                         });
+                       }
+                       if (safeDiscBtn) {
+                         safeDiscBtn->setOnClick([safeNm, id = uuid.isEmpty() ? ssid : uuid]() {
+                           if (safeNm) safeNm->activateConnection(id, false);
+                         });
+                       }
+                     }
+
+                     if (safeOffCard) safeOffCard->setVisibleInLayout(!enabled);
+                     if (safeAvailGroup) safeAvailGroup->setVisibleInLayout(enabled);
                    });
 
   QObject::connect(nm, &NetworkBridge::wifiDetailsReady, ctx.pageScope,
-                   [activeSsidPtr, activeIpVal](const QString& gotSsid, const QVariantMap& info) {
-                     if (gotSsid.isEmpty() || gotSsid != *activeSsidPtr) return;
+                   [activeSsidPtr, safeActiveIpVal](const QString& gotSsid, const QVariantMap& info) {
+                     if (!safeActiveIpVal || gotSsid.isEmpty() || gotSsid != *activeSsidPtr) return;
                      const QString ip = info.value(QStringLiteral("liveIpv4"),
                                                    info.value(QStringLiteral("ip4"))).toString();
-                     if (!ip.isEmpty()) activeIpVal->setText(ip);
+                     if (!ip.isEmpty()) safeActiveIpVal->setText(ip);
                    });
 
   QObject::connect(nm, &NetworkBridge::wifiAccessPointsInfoReady, ctx.pageScope,
-                   [availGroup, scanAction, showApEmpty, nm, ctx](const QVector<lerp::core::WifiAccessPointInfo>& aps) mutable {
+                   [safeAvailGroup, scanAction, showApEmpty, safeNm, safeWin, ctx](
+                       const QVector<lerp::core::WifiAccessPointInfo>& aps) mutable {
                      scanAction.setBusy(false, QStringLiteral("Scanning…"), QStringLiteral("Scan"), false);
+                     if (!safeAvailGroup) return;
                      if (aps.isEmpty()) {
                        showApEmpty(QStringLiteral("No wireless networks found"));
                        return;
                      }
-                     availGroup->clearRows();
+                     safeAvailGroup->clearRows();
                      const int limit = std::min<int>(static_cast<int>(aps.size()), 24);
                      int count = 0;
                      for (int i = 0; i < limit; ++i) {
@@ -840,17 +871,17 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
                                          .children(
                                              lerp::kit::ui::When(needsPassword, []() {
                                                return lerp::kit::ui::Icon(IconId::Lock)
-                                                   .iconSize(14.0)
+                                                   .iconSize(Tokens::Type::Body)
                                                    .color(ColorRole::TextSubtle);
                                              }),
                                              lerp::kit::ui::Child(
                                                  active
                                                      ? static_cast<QQuickItem*>(makeStatusPill(QStringLiteral("Active"), ColorRole::AccentSubtle, ColorRole::Accent))
                                                      : static_cast<QQuickItem*>(makeActionButton(QStringLiteral("Connect"), ButtonVariant::Utility,
-                                                                                                 [nm, ctx, ssid, known, needsPassword]() mutable {
+                                                                                                 [safeNm, safeWin, ctx, ssid, known, needsPassword]() mutable {
                                                                                                    if (known || !needsPassword) {
-                                                                                                     nm->connectWifi(ssid);
-                                                                                                     if (ctx.showToast) ctx.showToast(QStringLiteral("Connecting to %1…").arg(ssid));
+                                                                                                     if (safeNm) safeNm->connectWifi(ssid);
+                                                                                                     if (safeWin && ctx.showToast) ctx.showToast(QStringLiteral("Connecting to %1…").arg(ssid));
                                                                                                    } else {
                                                                                                      showWifiPasswordDialog(ctx, ssid);
                                                                                                    }
@@ -860,15 +891,16 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
                                          .get();
 
                        const QString sub = QStringLiteral("%1 · %2%").arg(secLabel).arg(strength);
-                       addActionRow(availGroup, ssid, sub, right, wifiIconForStrength(strength));
+                       addActionRow(safeAvailGroup, ssid, sub, right, wifiIconForStrength(strength));
                        ++count;
                      }
                      if (count == 0) showApEmpty(QStringLiteral("No wireless networks found"));
                    });
 
-  QObject::connect(nm, &NetworkBridge::networkChanged, ctx.pageScope, [nm]() {
-    nm->refreshWifiState();
-    nm->refreshWifiAccessPoints();
+  QObject::connect(nm, &NetworkBridge::networkChanged, ctx.pageScope, [safeNm]() {
+    if (!safeNm) return;
+    safeNm->refreshWifiState();
+    safeNm->refreshWifiAccessPoints();
   });
 
   nm->refreshWifiState();
@@ -878,73 +910,325 @@ void buildWifiPage(FlexItem* root, PageContext& ctx) {
 // Wi-Fi Details Sub-Page
 void buildWifiDetailsPage(FlexItem* root, PageContext& ctx) {
   auto* nm = ctx.backend->network();
+  QPointer<NetworkBridge> safeNm(nm);
+  QPointer<Window> safeWin(ctx.win);
   const QString ssid = ctx.props.value(QStringLiteral("ssid")).toString();
+  const QString initialUuid = ctx.props.value(QStringLiteral("uuid")).toString();
+  auto connKeyPtr = std::make_shared<QString>(initialUuid.isEmpty() ? ssid : initialUuid);
+  auto pendingApply = std::make_shared<bool>(false);
 
   auto* genGroup = makeGroup(root);
   auto* autoSw = addSwitchRow(genGroup, QStringLiteral("Auto-join this network"),
                               QStringLiteral("Reconnect automatically when in range"), true,
-                              [nm, ssid](bool on) { nm->setConnectionAutoconnect(ssid, on); },
+                              [safeNm, connKeyPtr](bool on) {
+                                if (safeNm && !connKeyPtr->isEmpty()) {
+                                  safeNm->setConnectionAutoconnect(*connKeyPtr, on);
+                                }
+                              },
                               IconId::Wifi);
+  auto* secLbl = addValueRow(genGroup, QStringLiteral("Security"), QStringLiteral("—"));
 
-  auto* netGroup = makeGroup(root, QStringLiteral("TCP/IP & DNS"));
-  auto* ipv4Lbl = addValueRow(netGroup, QStringLiteral("IPv4 Address"), QStringLiteral("Loading…"));
-  auto* maskLbl = addValueRow(netGroup, QStringLiteral("Subnet Mask"), QStringLiteral("—"));
-  auto* gwLbl = addValueRow(netGroup, QStringLiteral("Router"), QStringLiteral("—"));
-  auto* dnsLbl = addValueRow(netGroup, QStringLiteral("DNS Servers"), QStringLiteral("—"));
-  auto* secLbl = addValueRow(netGroup, QStringLiteral("Security"), QStringLiteral("—"));
+  auto* ipGroup = makeGroup(root, QStringLiteral("TCP/IP"));
+  auto* ipv4MethodRow = addComboRow(
+      ipGroup, QStringLiteral("IPv4 Method"),
+      QStringLiteral("Choose automatic DHCP, manual addressing, or disable IPv4"),
+      {QStringLiteral("Automatic (DHCP)"), QStringLiteral("Manual"), QStringLiteral("Disabled")},
+      0, {});
+
+  EntryRow* ipRow = nullptr;
+  EntryRow* maskRow = nullptr;
+  EntryRow* gwRow = nullptr;
+  ipGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("IPv4 Address"))
+                      .placeholder(QStringLiteral("192.168.1.50"))
+                      .ref(ipRow)
+                      .get());
+  ipGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Subnet Mask"))
+                      .placeholder(QStringLiteral("255.255.255.0"))
+                      .ref(maskRow)
+                      .get());
+  ipGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Gateway"))
+                      .placeholder(QStringLiteral("192.168.1.1"))
+                      .ref(gwRow)
+                      .get());
+
+  auto* dnsGroup = makeGroup(root, QStringLiteral("DNS"));
+  auto* autoDnsRow = addSwitchRow(
+      dnsGroup, QStringLiteral("Automatic DNS"),
+      QStringLiteral("Use DNS servers provided by DHCP"), true, {});
+  EntryRow* dnsServersRow = nullptr;
+  EntryRow* searchDomainsRow = nullptr;
+  dnsGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("DNS Servers"))
+                       .placeholder(QStringLiteral("1.1.1.1, 8.8.8.8"))
+                       .ref(dnsServersRow)
+                       .get());
+  dnsGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Search Domains"))
+                       .placeholder(QStringLiteral("example.com, corp.local"))
+                       .ref(searchDomainsRow)
+                       .get());
+
+  auto* proxyGroup = makeGroup(root, QStringLiteral("Proxy (Per-Network)"));
+  auto* pacSw = addSwitchRow(
+      proxyGroup, QStringLiteral("Automatic Proxy (PAC)"),
+      QStringLiteral("Configure proxy auto-configuration for this network only"), false, {});
+  EntryRow* pacUrlRow = nullptr;
+  proxyGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("PAC URL"))
+                         .placeholder(QStringLiteral("https://proxy.example.com/proxy.pac"))
+                         .ref(pacUrlRow)
+                         .get());
+
+  auto applyAction = makeSpinnerAction(QStringLiteral("Apply Changes"), {}, ButtonVariant::Primary);
+  applyAction.button->setControlHeight(Tokens::ControlSize::Md);
+  root->addChild(lerp::kit::ui::HStack()
+                     .justify(FlexJustify::End)
+                     .children(lerp::kit::ui::Child(applyAction.container, 0.0))
+                     .get(),
+                 0.0);
 
   auto* actGroup = makeGroup(root, QStringLiteral("Actions"));
   addActionRow(actGroup, QStringLiteral("Renew DHCP Lease"),
                QStringLiteral("Request a fresh IP address from the router"),
-               makeActionButton(QStringLiteral("Renew"), ButtonVariant::Utility, [nm, ssid, toast = ctx.showToast]() {
-                 nm->renewWifiLease(ssid);
-                 if (toast) toast(QStringLiteral("Renewing DHCP lease…"));
-               }, Tokens::ControlSize::Sm),
+               makeActionButton(QStringLiteral("Renew"), ButtonVariant::Utility,
+                                [safeNm, safeWin, ssid, toast = ctx.showToast]() {
+                                  if (safeNm) safeNm->renewWifiLease(ssid);
+                                  if (safeWin && toast) toast(QStringLiteral("Renewing DHCP lease…"));
+                                },
+                                Tokens::ControlSize::Sm),
                IconId::Refresh);
   addButtonRow(actGroup, QStringLiteral("Forget This Network"), RowTone::Destructive,
-               [win = ctx.win, nm, ssid, nav = ctx.navigate]() {
-                 showAlertDialog(win, {
-                     .icon = IconId::Trash,
-                     .heading = QStringLiteral("Forget %1?").arg(ssid),
-                     .body = QStringLiteral("Saved credentials and auto-connect preferences for this network will be removed."),
-                     .responses = {
-                         {QStringLiteral("cancel"), QStringLiteral("Cancel"), RowTone::Default, false},
-                         {QStringLiteral("forget"), QStringLiteral("Forget"), RowTone::Destructive, true},
-                     },
-                     .onResponse = [nm, ssid, nav](const QString& id) {
-                       if (id == QLatin1String("forget")) {
-                         nm->deleteConnection(ssid);
-                         nav(QStringLiteral("wifi"), {});
-                       }
-                     },
-                 });
+               [safeWin, safeNm, connKeyPtr, ssid, nav = ctx.navigate]() {
+                 showDestructiveConfirmDialog(
+                     safeWin, IconId::Trash,
+                     QStringLiteral("Forget %1?").arg(ssid),
+                     QStringLiteral("Saved credentials and auto-connect preferences for this network will be removed."),
+                     QStringLiteral("Forget"),
+                     [safeNm, connKeyPtr, nav]() {
+                       if (safeNm && !connKeyPtr->isEmpty()) safeNm->deleteConnection(*connKeyPtr);
+                       nav(QStringLiteral("wifi"), {});
+                     });
                },
                IconId::Trash);
 
-  QObject::connect(nm, &NetworkBridge::wifiDetailsReady, ctx.pageScope,
-                   [ssid, autoSw, ipv4Lbl, maskLbl, gwLbl, dnsLbl, secLbl](const QString& gotSsid, const QVariantMap& info) {
-                     if (gotSsid != ssid) return;
-                     autoSw->setChecked(info.value(QStringLiteral("autoconnect"), true).toBool());
-                     const QString ip4 = info.value(QStringLiteral("liveIpv4"),
-                                                    info.value(QStringLiteral("ip4"))).toString();
-                     const QString mask = info.value(QStringLiteral("liveMask"),
-                                                     info.value(QStringLiteral("subnet"))).toString();
-                     const QString gw = info.value(QStringLiteral("ip4Gateway"),
-                                                   info.value(QStringLiteral("gateway"))).toString();
-                     ipv4Lbl->setText(ip4.isEmpty() ? QStringLiteral("—") : ip4);
-                     maskLbl->setText(mask.isEmpty() ? QStringLiteral("—") : mask);
-                     gwLbl->setText(gw.isEmpty() ? QStringLiteral("—") : gw);
-                     const QVariant dnsVar = info.contains(QStringLiteral("ip4Dns"))
-                         ? info.value(QStringLiteral("ip4Dns"))
-                         : info.value(QStringLiteral("dns"));
-                     const QString dnsStr = dnsVar.typeId() == QMetaType::QStringList
-                         ? dnsVar.toStringList().join(QStringLiteral(", "))
-                         : dnsVar.toString().trimmed();
-                     dnsLbl->setText(dnsStr.isEmpty() ? QStringLiteral("Automatic") : dnsStr);
-                     const QString sec = info.value(QStringLiteral("securityLabel"),
-                                                    info.value(QStringLiteral("security"))).toString();
-                     secLbl->setText(sec.isEmpty() ? QStringLiteral("—") : sec);
-                   });
+  QPointer<SwitchRow> safeAutoSw(autoSw);
+  QPointer<Label> safeSecLbl(secLbl);
+  QPointer<ComboRow> safeIpv4Method(ipv4MethodRow);
+  QPointer<EntryRow> safeIp(ipRow);
+  QPointer<EntryRow> safeMask(maskRow);
+  QPointer<EntryRow> safeGw(gwRow);
+  QPointer<SwitchRow> safeAutoDns(autoDnsRow);
+  QPointer<EntryRow> safeDnsServers(dnsServersRow);
+  QPointer<EntryRow> safeSearchDomains(searchDomainsRow);
+  QPointer<SwitchRow> safePacSw(pacSw);
+  QPointer<EntryRow> safePacUrl(pacUrlRow);
+
+  auto syncFieldStates = [safeIpv4Method, safeIp, safeMask, safeGw, safeAutoDns,
+                          safeDnsServers, safeSearchDomains, safePacSw, safePacUrl]() {
+    const int idx = safeIpv4Method ? safeIpv4Method->selectedIndex() : 0;
+    const bool isManual = (idx == 1);
+    const bool isDisabled = (idx == 2);
+    const bool autoDns = safeAutoDns ? safeAutoDns->isChecked() : true;
+    const bool pacOn = safePacSw ? safePacSw->isChecked() : false;
+
+    setEntryRowEnabled(safeIp, isManual);
+    setEntryRowEnabled(safeMask, isManual);
+    setEntryRowEnabled(safeGw, isManual);
+    if (safeAutoDns) safeAutoDns->setEnabled(!isDisabled);
+    setEntryRowEnabled(safeDnsServers, !isDisabled && !autoDns);
+    setEntryRowEnabled(safeSearchDomains, !isDisabled);
+    setEntryRowEnabled(safePacUrl, pacOn);
+
+    if (!isManual) {
+      if (safeIp) safeIp->setErrorText({});
+      if (safeMask) safeMask->setErrorText({});
+      if (safeGw) safeGw->setErrorText({});
+    }
+    if (isDisabled || autoDns) {
+      if (safeDnsServers) safeDnsServers->setErrorText({});
+    }
+    if (!pacOn && safePacUrl) {
+      safePacUrl->setErrorText({});
+    }
+  };
+
+  ipv4MethodRow->setOnChanged([syncFieldStates](int) { syncFieldStates(); });
+  autoDnsRow->setOnToggled([syncFieldStates](bool) { syncFieldStates(); });
+  pacSw->setOnToggled([syncFieldStates](bool) { syncFieldStates(); });
+  syncFieldStates();
+
+  applyAction.button->setOnClick(
+      [safeNm, safeWin, connKeyPtr, pendingApply, applyAction,
+       safeIpv4Method, safeIp, safeMask, safeGw, safeAutoDns,
+       safeDnsServers, safeSearchDomains, safePacSw, safePacUrl,
+       showToast = ctx.showToast]() {
+        if (*pendingApply || !safeNm || connKeyPtr->isEmpty() || !safeIpv4Method ||
+            !safeIp || !safeMask || !safeGw || !safeAutoDns ||
+            !safeDnsServers || !safeSearchDomains || !safePacSw || !safePacUrl) {
+          return;
+        }
+
+        for (EntryRow* r : {safeIp.data(), safeMask.data(), safeGw.data(),
+                            safeDnsServers.data(), safeSearchDomains.data(), safePacUrl.data()}) {
+          if (r) r->setErrorText({});
+        }
+
+        const int methodIdx = safeIpv4Method->selectedIndex();
+        const QString method = (methodIdx == 1)
+            ? QStringLiteral("manual")
+            : (methodIdx == 2 ? QStringLiteral("disabled") : QStringLiteral("auto"));
+
+        QVariantMap changes;
+        changes.insert(QStringLiteral("ipv4Method"), method);
+
+        if (methodIdx == 1) {
+          const QString ip = safeIp->text().trimmed();
+          const QString mask = safeMask->text().trimmed();
+          const QString gw = safeGw->text().trimmed();
+          QString ipErr;
+          if (!validateIpv4Input(ip, &ipErr)) {
+            safeIp->setErrorText(ipErr);
+            relayoutAncestors(safeIp);
+            return;
+          }
+          if (!mask.isEmpty() && !ip.contains(QLatin1Char('/'))) {
+            bool maskOk = false;
+            const int prefix = NetworkBridge::maskToPrefix(mask, &maskOk);
+            if (!maskOk || prefix < 1 || prefix > 32) {
+              safeMask->setErrorText(QStringLiteral("Enter a valid IPv4 subnet mask."));
+              relayoutAncestors(safeMask);
+              return;
+            }
+          }
+          if (!gw.isEmpty()) {
+            bool gwOk = false;
+            NetworkBridge::ipv4ToNetworkOrder(gw, &gwOk);
+            if (!gwOk) {
+              safeGw->setErrorText(QStringLiteral("Enter a valid IPv4 gateway address."));
+              relayoutAncestors(safeGw);
+              return;
+            }
+          }
+          changes.insert(QStringLiteral("ipv4Address"), ip);
+          changes.insert(QStringLiteral("ipv4Mask"), mask);
+          changes.insert(QStringLiteral("ipv4Gateway"), gw);
+        }
+
+        if (methodIdx != 2) {
+          const bool customDns = !safeAutoDns->isChecked();
+          const QString dnsText = safeDnsServers->text().trimmed();
+          if (customDns) {
+            if (splitCommaList(dnsText).isEmpty()) {
+              safeDnsServers->setErrorText(QStringLiteral("Enter at least one IPv4 DNS server."));
+              relayoutAncestors(safeDnsServers);
+              return;
+            }
+            QString dnsErr;
+            if (!validateDnsListInput(dnsText, &dnsErr)) {
+              safeDnsServers->setErrorText(dnsErr);
+              relayoutAncestors(safeDnsServers);
+              return;
+            }
+          }
+          changes.insert(QStringLiteral("dnsCustom"), customDns);
+          changes.insert(QStringLiteral("dnsList"), customDns ? dnsText : QString());
+          changes.insert(QStringLiteral("dnsSearch"), safeSearchDomains->text().trimmed());
+        }
+
+        const bool pacOn = safePacSw->isChecked();
+        const QString pacUrl = safePacUrl->text().trimmed();
+        if (pacOn && !NetworkBridge::isValidPacUrl(pacUrl)) {
+          safePacUrl->setErrorText(QStringLiteral("Enter a valid http:// or https:// PAC URL."));
+          relayoutAncestors(safePacUrl);
+          return;
+        }
+        changes.insert(QStringLiteral("proxyPac"), pacOn);
+        changes.insert(QStringLiteral("proxyAuto"), false);
+        changes.insert(QStringLiteral("proxyPacUrl"), pacOn ? pacUrl : QString());
+        changes.insert(QStringLiteral("reapply"), true);
+
+        *pendingApply = true;
+        applyAction.setBusy(true, QStringLiteral("Applying…"), QStringLiteral("Apply Changes"));
+        safeNm->applyWifiDetails(*connKeyPtr, changes);
+        if (safeWin && showToast) showToast(QStringLiteral("Applying network changes…"));
+      });
+
+  QObject::connect(
+      nm, &NetworkBridge::operationFinished, ctx.pageScope,
+      [pendingApply, applyAction, safeNm, safeWin, ssid, showToast = ctx.showToast](
+          const QString& op, bool ok, const QString& err) {
+        if (op != QLatin1String("applyWifiDetails") || !*pendingApply) return;
+        *pendingApply = false;
+        applyAction.setBusy(false, QStringLiteral("Applying…"), QStringLiteral("Apply Changes"));
+        if (ok) {
+          if (safeWin && showToast) showToast(QStringLiteral("Network settings saved"));
+          if (safeNm && !ssid.isEmpty()) safeNm->refreshWifiDetails(ssid);
+        } else if (safeWin && showToast) {
+          showToast(err.isEmpty() ? QStringLiteral("Could not save network settings") : err);
+        }
+      });
+
+  QObject::connect(
+      nm, &NetworkBridge::wifiDetailsReady, ctx.pageScope,
+      [ssid, connKeyPtr, safeAutoSw, safeSecLbl, safeIpv4Method, safeIp, safeMask, safeGw,
+       safeAutoDns, safeDnsServers, safeSearchDomains, safePacSw, safePacUrl, syncFieldStates](
+          const QString& gotSsid, const QVariantMap& info) {
+        if (gotSsid != ssid) return;
+        const QString uuid = info.value(QStringLiteral("uuid")).toString().trimmed();
+        if (!uuid.isEmpty()) *connKeyPtr = uuid;
+
+        if (safeAutoSw) safeAutoSw->setChecked(info.value(QStringLiteral("autoconnect"), true).toBool());
+        if (safeSecLbl) {
+          const QString sec = info.value(QStringLiteral("securityLabel"),
+                                         info.value(QStringLiteral("security"))).toString();
+          safeSecLbl->setText(sec.isEmpty() ? QStringLiteral("—") : sec);
+        }
+
+        const QString method = info.value(QStringLiteral("ipv4Method"), QStringLiteral("auto"))
+                                   .toString().trimmed().toLower();
+        const int methodIdx = (method == QLatin1String("manual"))
+            ? 1
+            : (method == QLatin1String("disabled") ? 2 : 0);
+        if (safeIpv4Method) safeIpv4Method->setSelectedIndex(methodIdx);
+
+        QString cfgIp;
+        const QStringList cfgAddrs = info.value(QStringLiteral("ipv4Addresses")).toStringList();
+        if (!cfgAddrs.isEmpty()) {
+          const QString first = cfgAddrs.first();
+          const int slash = first.indexOf(QLatin1Char('/'));
+          cfgIp = slash > 0 ? first.left(slash) : first;
+        }
+        const QString liveIp = info.value(QStringLiteral("liveIpv4"),
+                                          info.value(QStringLiteral("ip4"))).toString();
+        const QString cfgMask = info.value(QStringLiteral("ipv4MaskCfg")).toString();
+        const QString liveMask = info.value(QStringLiteral("liveMask"),
+                                            info.value(QStringLiteral("subnet"))).toString();
+        const QString cfgGw = info.value(QStringLiteral("ipv4GatewayCfg")).toString();
+        const QString liveGw = info.value(QStringLiteral("ip4Gateway"),
+                                          info.value(QStringLiteral("gateway"))).toString();
+
+        if (safeIp) safeIp->setText(methodIdx == 1 && !cfgIp.isEmpty() ? cfgIp : (!liveIp.isEmpty() ? liveIp : cfgIp));
+        if (safeMask) safeMask->setText(methodIdx == 1 && !cfgMask.isEmpty() ? cfgMask : (!liveMask.isEmpty() ? liveMask : cfgMask));
+        if (safeGw) safeGw->setText(methodIdx == 1 && !cfgGw.isEmpty() ? cfgGw : (!liveGw.isEmpty() ? liveGw : cfgGw));
+
+        const QStringList cfgDns = info.value(QStringLiteral("ipv4DnsCfg")).toStringList();
+        const QStringList liveDns = info.value(QStringLiteral("ip4Dns")).toStringList();
+        const bool customDns = info.value(QStringLiteral("ipv4IgnoreAutoDns")).toBool() || !cfgDns.isEmpty();
+        if (safeAutoDns) safeAutoDns->setChecked(!customDns);
+        if (safeDnsServers) {
+          const QStringList& shownDns = customDns && !cfgDns.isEmpty() ? cfgDns : liveDns;
+          safeDnsServers->setText(shownDns.join(QStringLiteral(", ")));
+        }
+        if (safeSearchDomains) {
+          const QStringList cfgSearch = info.value(QStringLiteral("ipv4DnsSearchCfg")).toStringList();
+          safeSearchDomains->setText(cfgSearch.join(QStringLiteral(", ")));
+        }
+
+        const QString proxyMethod = info.value(QStringLiteral("proxyMethod")).toString().trimmed().toLower();
+        const QString pacUrl = info.value(QStringLiteral("proxyPacUrl")).toString().trimmed();
+        const bool pacOn = (proxyMethod == QLatin1String("auto") && !pacUrl.isEmpty());
+        if (safePacSw) safePacSw->setChecked(pacOn);
+        if (safePacUrl) safePacUrl->setText(pacUrl);
+
+        syncFieldStates();
+      });
 
   if (!ssid.isEmpty()) nm->refreshWifiDetails(ssid);
 }
