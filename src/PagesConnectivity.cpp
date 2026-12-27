@@ -4,19 +4,160 @@
 #include "BluetoothBridge.h"
 #include "FirewallBridge.h"
 #include "NetworkBridge.h"
+#include "SystemInfo.h"
 #include "SystemTypes.hpp"
 
 #include <lerp/kit/UI.hpp>
 
+#include <QFileInfo>
 #include <QHostInfo>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QSysInfo>
 
 #include <algorithm>
+#include <memory>
 
 namespace lerp::settings {
 using namespace lerp::kit;
 using namespace lerp::settings::ui;
 
 namespace {
+
+constexpr qreal kPasswordModalWidth = 360.0;
+constexpr qreal kHiddenWifiModalWidth = 420.0;
+constexpr qreal kWiredModalWidth = 440.0;
+constexpr qreal kVpnModalWidth = 440.0;
+constexpr qreal kWiredScrollMaxH = 380.0;
+constexpr qreal kModalChromeAllowance = 180.0;
+constexpr qreal kModalMinScrollH = 220.0;
+
+void setEntryRowEnabled(EntryRow* row, bool enabled) {
+  if (!row) return;
+  row->setEnabled(enabled);
+  row->setOpacity(enabled ? 1.0 : Tokens::Opacity::Disabled);
+  if (!enabled) {
+    if (auto* tf = row->textField()) tf->clearFocus();
+  }
+}
+
+QStringList splitCommaList(const QString& raw) {
+  static const QRegularExpression kSep(QStringLiteral("[,;\\s]+"));
+  const QStringList parts = raw.split(kSep, Qt::SkipEmptyParts);
+  QStringList out;
+  out.reserve(parts.size());
+  for (const QString& p : parts) {
+    const QString t = p.trimmed();
+    if (!t.isEmpty()) out.append(t);
+  }
+  return out;
+}
+
+bool validateIpv4Input(const QString& raw, QString* errorOut) {
+  const QString trimmed = raw.trimmed();
+  if (trimmed.isEmpty()) {
+    if (errorOut) *errorOut = QStringLiteral("Enter an IPv4 address.");
+    return false;
+  }
+  QString ipPart = trimmed;
+  if (trimmed.contains(QLatin1Char('/'))) {
+    const QStringList parts = trimmed.split(QLatin1Char('/'));
+    if (parts.size() != 2) {
+      if (errorOut) *errorOut = QStringLiteral("Enter a valid IPv4 CIDR prefix (1–32).");
+      return false;
+    }
+    ipPart = parts.at(0).trimmed();
+    bool pOk = false;
+    const int prefix = parts.at(1).trimmed().toInt(&pOk, 10);
+    if (!pOk || prefix < 1 || prefix > 32) {
+      if (errorOut) *errorOut = QStringLiteral("Enter a valid IPv4 CIDR prefix (1–32).");
+      return false;
+    }
+  }
+  bool ipOk = false;
+  NetworkBridge::ipv4ToNetworkOrder(ipPart, &ipOk);
+  if (!ipOk) {
+    if (errorOut) *errorOut = QStringLiteral("Enter a valid IPv4 address.");
+    return false;
+  }
+  return true;
+}
+
+bool validateDnsListInput(const QString& raw, QString* errorOut) {
+  const QStringList servers = splitCommaList(raw);
+  for (const QString& srv : servers) {
+    bool ok = false;
+    NetworkBridge::ipv4ToNetworkOrder(srv, &ok);
+    if (!ok) {
+      if (errorOut) *errorOut = QStringLiteral("Invalid IPv4 DNS server: %1").arg(srv);
+      return false;
+    }
+  }
+  return true;
+}
+
+FlexItem* makeModalCard(Window* win, const QString& title, qreal width, FlexItem*& outBody) {
+  QPointer<Window> safeWin(win);
+  FlexItem* body = nullptr;
+  auto* card = lerp::kit::ui::VStack()
+                   .bg(ColorRole::SidebarBg, Tokens::Radius::Window)
+                   .padding(Tokens::Space::None)
+                   .spacing(Tokens::Space::None)
+                   .fixedWidth(width)
+                   .children(
+                       lerp::kit::ui::HStack()
+                           .align(FlexAlign::Center)
+                           .fixedHeight(Tokens::ControlSize::HeaderSlim)
+                           .padding(Tokens::Space::None, Tokens::Space::Md)
+                           .spacing(Tokens::Space::Sm)
+                           .children(
+                               lerp::kit::ui::Box().fixedWidth(Tokens::Space::Xs),
+                               lerp::kit::ui::Text(title)
+                                   .font(Tokens::Type::TitleSm, QFont::DemiBold)
+                                   .color(ColorRole::Text)
+                                   .elide(TextElide::Right)
+                                   .grow(1.0),
+                               lerp::kit::ui::Child(
+                                   makeWindowControlButton(IconId::X, [safeWin]() {
+                                     if (safeWin) safeWin->hideOverlay();
+                                   }),
+                                   0.0)),
+                       lerp::kit::ui::VStack()
+                           .padding(Tokens::Space::None, Tokens::Space::Lg)
+                           .spacing(Tokens::Space::Md)
+                           .ref(body),
+                       lerp::kit::ui::Box().fixedHeight(Tokens::Space::Lg))
+                   .get();
+  outBody = body;
+  return card;
+}
+
+QString formatVpnType(const QString& type, const QString& serviceType) {
+  const QString st = serviceType.trimmed().toLower();
+  if (st.contains(QStringLiteral("openvpn"))) return QStringLiteral("OpenVPN");
+  if (st.contains(QStringLiteral("wireguard"))) return QStringLiteral("WireGuard");
+  if (st.contains(QStringLiteral("l2tp"))) return QStringLiteral("L2TP");
+  if (st.contains(QStringLiteral("pptp"))) return QStringLiteral("PPTP");
+  if (st.contains(QStringLiteral("openconnect"))) return QStringLiteral("OpenConnect");
+  if (st.contains(QStringLiteral("strongswan")) || st.contains(QStringLiteral("libreswan"))) {
+    return QStringLiteral("IPsec / IKEv2");
+  }
+  const QString t = type.trimmed().toLower();
+  if (t == QLatin1String("wireguard")) return QStringLiteral("WireGuard");
+  if (t == QLatin1String("openvpn")) return QStringLiteral("OpenVPN");
+  if (!serviceType.trimmed().isEmpty()) return serviceType.trimmed();
+  if (!type.trimmed().isEmpty()) return type.trimmed();
+  return QStringLiteral("VPN");
+}
+
+QString resolveHostName(const QString& overrideName = {}) {
+  if (!overrideName.trimmed().isEmpty()) return overrideName.trimmed();
+  const QString machine = QSysInfo::machineHostName().trimmed();
+  if (!machine.isEmpty()) return machine;
+  const QString local = QHostInfo::localHostName().trimmed();
+  if (!local.isEmpty()) return local;
+  return QStringLiteral("this computer");
+}
 
 void showWifiPasswordDialog(PageContext& ctx, const QString& ssid) {
   InputDialogSpec spec;
@@ -25,14 +166,526 @@ void showWifiPasswordDialog(PageContext& ctx, const QString& ssid) {
   spec.placeholder = QStringLiteral("Password");
   spec.confirmLabel = QStringLiteral("Connect");
   spec.passwordMode = true;
-  spec.width = 360.0;
-  spec.onAccept = [backend = ctx.backend, showToast = ctx.showToast, ssid](const QString& pw) {
-    if (!pw.isEmpty()) {
-      backend->network()->connectWifi(ssid, pw);
-      if (showToast) showToast(QStringLiteral("Connecting to %1…").arg(ssid));
+  spec.width = kPasswordModalWidth;
+  spec.onAccept = [safeBe = QPointer<SettingsBackend>(ctx.backend),
+                   safeWin = QPointer<Window>(ctx.win),
+                   showToast = ctx.showToast, ssid](const QString& pw) {
+    if (!pw.isEmpty() && safeBe) {
+      safeBe->network()->connectWifi(ssid, pw);
+      if (safeWin && showToast) showToast(QStringLiteral("Connecting to %1…").arg(ssid));
     }
   };
   showInputDialog(ctx.win, spec);
+}
+
+void showHiddenWifiDialog(PageContext& ctx) {
+  if (!ctx.win || !ctx.backend) return;
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(ctx.backend);
+
+  FlexItem* body = nullptr;
+  auto* card = makeModalCard(ctx.win, QStringLiteral("Join Hidden Network"), kHiddenWifiModalWidth, body);
+
+  body->addChild(lerp::kit::ui::Text(
+                     QStringLiteral("Enter the SSID and optional password of a wireless network that does not broadcast its name."))
+                     .fontSize(Tokens::Type::Label)
+                     .color(ColorRole::TextMuted)
+                     .wrap(true)
+                     .get(),
+                 0.0);
+
+  auto* formGroup = makeGroup(body);
+  EntryRow* ssidRow = nullptr;
+  EntryRow* pwRow = nullptr;
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Network Name (SSID)"))
+                        .placeholder(QStringLiteral("Hidden network name"))
+                        .ref(ssidRow)
+                        .get());
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Password"))
+                        .placeholder(QStringLiteral("Leave empty for open networks"))
+                        .passwordMode(true)
+                        .ref(pwRow)
+                        .get());
+
+  constexpr qreal kBtnR = Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md);
+  Spinner* spinner = nullptr;
+  Button* cancelBtn = nullptr;
+  Button* joinBtn = nullptr;
+
+  auto* footer = lerp::kit::ui::HStack()
+                     .align(FlexAlign::Center)
+                     .justify(FlexJustify::End)
+                     .spacing(Tokens::Space::Sm)
+                     .children(
+                         lerp::kit::ui::Spinner(Tokens::Type::Body)
+                             .spinning(false)
+                             .visible(false)
+                             .ref(spinner),
+                         lerp::kit::ui::Button(QStringLiteral("Cancel"))
+                             .variant(ButtonVariant::Subtle)
+                             .font(Tokens::Type::BodySm, QFont::Medium)
+                             .controlHeight(Tokens::ControlSize::Md)
+                             .radius(kBtnR)
+                             .onClick([safeWin]() {
+                               if (safeWin) safeWin->hideOverlay();
+                             })
+                             .ref(cancelBtn),
+                         lerp::kit::ui::Button(QStringLiteral("Join"))
+                             .variant(ButtonVariant::Primary)
+                             .font(Tokens::Type::BodySm, QFont::Medium)
+                             .controlHeight(Tokens::ControlSize::Md)
+                             .radius(kBtnR)
+                             .ref(joinBtn))
+                     .get();
+  body->addChild(footer, 0.0);
+
+  QPointer<FlexItem> safeCard(card);
+  QPointer<EntryRow> safeSsid(ssidRow);
+  QPointer<EntryRow> safePw(pwRow);
+  QPointer<Spinner> safeSpin(spinner);
+  QPointer<Button> safeCancel(cancelBtn);
+  QPointer<Button> safeJoin(joinBtn);
+  auto busy = std::make_shared<bool>(false);
+
+  ssidRow->setOnTextChanged([safeCard, safeSsid](const QString&) {
+    if (safeSsid) {
+      safeSsid->setErrorText({});
+      syncModalCardHeight(safeCard, kHiddenWifiModalWidth);
+    }
+  });
+
+  auto submit = [safeWin, safeBe, safeCard, safeSsid, safePw, safeSpin, safeCancel, safeJoin,
+                 busy, showToast = ctx.showToast]() {
+    if (*busy || !safeBe || !safeSsid || !safePw) return;
+    const QString ssid = safeSsid->text().trimmed();
+    const QString pw = safePw->text();
+    if (ssid.isEmpty() || !NetworkBridge::isValidWifiSsid(ssid)) {
+      safeSsid->setErrorText(QStringLiteral("Enter a valid Wi-Fi network name (1–32 bytes)."));
+      syncModalCardHeight(safeCard, kHiddenWifiModalWidth);
+      return;
+    }
+
+    *busy = true;
+    safeSsid->setErrorText({});
+    setEntryRowEnabled(safeSsid, false);
+    setEntryRowEnabled(safePw, false);
+    if (safeCancel) safeCancel->setEnabled(false);
+    if (safeJoin) {
+      safeJoin->setEnabled(false);
+      safeJoin->setText(QStringLiteral("Joining…"));
+    }
+    if (safeSpin) {
+      safeSpin->setVisible(true);
+      safeSpin->setSpinning(true);
+    }
+    syncModalCardHeight(safeCard, kHiddenWifiModalWidth);
+
+    safeBe->connectHiddenWifiAsync(
+        ssid, pw,
+        [safeWin, safeCard, safeSsid, safePw, safeSpin, safeCancel, safeJoin,
+         busy, showToast, ssid](bool ok, const QString& err) {
+          *busy = false;
+          if (ok) {
+            if (safeWin && safeCard) safeWin->hideOverlay();
+            if (safeWin && showToast) showToast(QStringLiteral("Connected to %1").arg(ssid));
+            return;
+          }
+          const QString msg = err.isEmpty()
+              ? QStringLiteral("Could not connect to %1").arg(ssid)
+              : err;
+          if (safeCard) {
+            setEntryRowEnabled(safeSsid, true);
+            setEntryRowEnabled(safePw, true);
+            if (safeCancel) safeCancel->setEnabled(true);
+            if (safeJoin) {
+              safeJoin->setEnabled(true);
+              safeJoin->setText(QStringLiteral("Join"));
+            }
+            if (safeSpin) {
+              safeSpin->setSpinning(false);
+              safeSpin->setVisible(false);
+            }
+            if (safeSsid) safeSsid->setErrorText(msg);
+            syncModalCardHeight(safeCard, kHiddenWifiModalWidth);
+          }
+          if (safeWin && showToast) showToast(msg);
+        });
+  };
+
+  joinBtn->setOnClick(submit);
+  ssidRow->setOnApply([submit](const QString&) { submit(); });
+  pwRow->setOnApply([submit](const QString&) { submit(); });
+
+  presentModalCard(ctx.win, card, kHiddenWifiModalWidth);
+  if (auto* tf = ssidRow->textField()) tf->focusInput();
+}
+
+void showAddWiredProfileDialog(PageContext& ctx, const QString& suggestedIface) {
+  if (!ctx.win || !ctx.backend) return;
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<SettingsBackend> safeBe(ctx.backend);
+
+  FlexItem* body = nullptr;
+  auto* card = makeModalCard(ctx.win, QStringLiteral("New Wired Profile"), kWiredModalWidth, body);
+
+  auto* scroll = new ScrollView();
+  scroll->setContentPadding(Tokens::Space::None, Tokens::Space::None);
+  scroll->setContentSpacing(Tokens::Space::Md);
+
+  auto* formHost = scroll->content();
+  auto* formGroup = makeGroup(formHost);
+
+  EntryRow* nameRow = nullptr;
+  EntryRow* ifaceRow = nullptr;
+  EntryRow* ipRow = nullptr;
+  EntryRow* maskRow = nullptr;
+  EntryRow* gwRow = nullptr;
+  EntryRow* dnsRow = nullptr;
+
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Profile Name"))
+                        .placeholder(QStringLiteral("Office Ethernet"))
+                        .ref(nameRow)
+                        .get());
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Interface"))
+                        .placeholder(suggestedIface.isEmpty()
+                                         ? QStringLiteral("Optional (e.g. enp0s3)")
+                                         : QStringLiteral("Optional (e.g. %1)").arg(suggestedIface))
+                        .ref(ifaceRow)
+                        .get());
+
+  auto* methodRow = addComboRow(
+      formGroup, QStringLiteral("IPv4 Method"), {},
+      {QStringLiteral("Automatic (DHCP)"), QStringLiteral("Manual")}, 0, {});
+
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("IPv4 Address"))
+                        .placeholder(QStringLiteral("192.168.1.50"))
+                        .ref(ipRow)
+                        .get());
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Subnet Mask"))
+                        .placeholder(QStringLiteral("255.255.255.0"))
+                        .ref(maskRow)
+                        .get());
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Gateway"))
+                        .placeholder(QStringLiteral("192.168.1.1"))
+                        .ref(gwRow)
+                        .get());
+  formGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("DNS Servers"))
+                        .placeholder(QStringLiteral("Optional, comma-separated (e.g. 1.1.1.1, 8.8.8.8)"))
+                        .ref(dnsRow)
+                        .get());
+
+  const qreal scrollH = std::min<qreal>(
+      kWiredScrollMaxH,
+      std::max<qreal>(kModalMinScrollH, ctx.win->height() - kModalChromeAllowance));
+  scroll->setImplicitHeight(scrollH);
+  scroll->setHeight(scrollH);
+  body->addChild(scroll, 0.0);
+
+  constexpr qreal kBtnR = Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md);
+  Spinner* spinner = nullptr;
+  Button* cancelBtn = nullptr;
+  Button* createBtn = nullptr;
+
+  auto* footer = lerp::kit::ui::HStack()
+                     .align(FlexAlign::Center)
+                     .justify(FlexJustify::End)
+                     .spacing(Tokens::Space::Sm)
+                     .children(
+                         lerp::kit::ui::Spinner(Tokens::Type::Body)
+                             .spinning(false)
+                             .visible(false)
+                             .ref(spinner),
+                         lerp::kit::ui::Button(QStringLiteral("Cancel"))
+                             .variant(ButtonVariant::Subtle)
+                             .font(Tokens::Type::BodySm, QFont::Medium)
+                             .controlHeight(Tokens::ControlSize::Md)
+                             .radius(kBtnR)
+                             .onClick([safeWin]() {
+                               if (safeWin) safeWin->hideOverlay();
+                             })
+                             .ref(cancelBtn),
+                         lerp::kit::ui::Button(QStringLiteral("Create Profile"))
+                             .variant(ButtonVariant::Primary)
+                             .font(Tokens::Type::BodySm, QFont::Medium)
+                             .controlHeight(Tokens::ControlSize::Md)
+                             .radius(kBtnR)
+                             .ref(createBtn))
+                     .get();
+  body->addChild(footer, 0.0);
+
+  QPointer<FlexItem> safeCard(card);
+  QPointer<PreferencesGroup> safeFormGroup(formGroup);
+  QPointer<EntryRow> safeName(nameRow);
+  QPointer<EntryRow> safeIface(ifaceRow);
+  QPointer<ComboRow> safeMethod(methodRow);
+  QPointer<EntryRow> safeIp(ipRow);
+  QPointer<EntryRow> safeMask(maskRow);
+  QPointer<EntryRow> safeGw(gwRow);
+  QPointer<EntryRow> safeDns(dnsRow);
+  QPointer<Spinner> safeSpin(spinner);
+  QPointer<Button> safeCancel(cancelBtn);
+  QPointer<Button> safeCreate(createBtn);
+  auto busy = std::make_shared<bool>(false);
+
+  auto relayoutForm = [safeCard, safeFormGroup]() {
+    if (safeFormGroup) relayoutAncestors(safeFormGroup);
+    if (safeCard) syncModalCardHeight(safeCard, kWiredModalWidth);
+  };
+
+  auto syncManualFields = [safeMethod, safeIp, safeMask, safeGw, relayoutForm]() {
+    const bool manual = safeMethod && safeMethod->selectedIndex() == 1;
+    setEntryRowEnabled(safeIp, manual);
+    setEntryRowEnabled(safeMask, manual);
+    setEntryRowEnabled(safeGw, manual);
+    if (!manual) {
+      if (safeIp) safeIp->setErrorText({});
+      if (safeMask) safeMask->setErrorText({});
+      if (safeGw) safeGw->setErrorText({});
+      relayoutForm();
+    }
+  };
+  methodRow->setOnChanged([syncManualFields](int) { syncManualFields(); });
+  syncManualFields();
+
+  auto clearErrors = [safeName, safeIface, safeIp, safeMask, safeGw, safeDns, relayoutForm]() {
+    for (EntryRow* r : {safeName.data(), safeIface.data(), safeIp.data(),
+                        safeMask.data(), safeGw.data(), safeDns.data()}) {
+      if (r) r->setErrorText({});
+    }
+    relayoutForm();
+  };
+
+  auto submit = [safeWin, safeBe, safeCard, safeName, safeIface, safeMethod, safeIp, safeMask,
+                 safeGw, safeDns, safeSpin, safeCancel, safeCreate, busy,
+                 clearErrors, relayoutForm, syncManualFields, showToast = ctx.showToast]() {
+    if (*busy || !safeBe || !safeName || !safeIface || !safeMethod ||
+        !safeIp || !safeMask || !safeGw || !safeDns) {
+      return;
+    }
+    clearErrors();
+
+    auto failField = [relayoutForm](EntryRow* row, const QString& err) {
+      if (row) {
+        row->setErrorText(err);
+        relayoutAncestors(row);
+      }
+      relayoutForm();
+    };
+
+    const QString name = safeName->text().trimmed();
+    if (name.isEmpty()) {
+      failField(safeName, QStringLiteral("Profile name is required."));
+      return;
+    }
+    const QString iface = safeIface->text().trimmed();
+    if (!iface.isEmpty() && !NetworkBridge::isValidIfname(iface)) {
+      failField(safeIface, QStringLiteral("Enter a valid Linux interface name."));
+      return;
+    }
+
+    const bool manual = safeMethod->selectedIndex() == 1;
+    const QString ip = safeIp->text().trimmed();
+    const QString mask = safeMask->text().trimmed();
+    const QString gw = safeGw->text().trimmed();
+    const QString dns = safeDns->text().trimmed();
+
+    if (manual) {
+      QString ipErr;
+      if (!validateIpv4Input(ip, &ipErr)) {
+        failField(safeIp, ipErr);
+        return;
+      }
+      if (!mask.isEmpty() && !ip.contains(QLatin1Char('/'))) {
+        bool maskOk = false;
+        const int prefix = NetworkBridge::maskToPrefix(mask, &maskOk);
+        if (!maskOk || prefix < 1 || prefix > 32) {
+          failField(safeMask, QStringLiteral("Enter a valid IPv4 subnet mask."));
+          return;
+        }
+      }
+      if (!gw.isEmpty()) {
+        bool gwOk = false;
+        NetworkBridge::ipv4ToNetworkOrder(gw, &gwOk);
+        if (!gwOk) {
+          failField(safeGw, QStringLiteral("Enter a valid IPv4 gateway address."));
+          return;
+        }
+      }
+    }
+
+    if (!dns.isEmpty()) {
+      QString dnsErr;
+      if (!validateDnsListInput(dns, &dnsErr)) {
+        failField(safeDns, dnsErr);
+        return;
+      }
+    }
+
+    QVariantMap details;
+    details.insert(QStringLiteral("ipv4Method"), manual ? QStringLiteral("manual") : QStringLiteral("auto"));
+    if (manual) {
+      details.insert(QStringLiteral("ipv4Address"), ip);
+      if (!mask.isEmpty()) details.insert(QStringLiteral("ipv4Mask"), mask);
+      if (!gw.isEmpty()) details.insert(QStringLiteral("ipv4Gateway"), gw);
+    }
+    if (!dns.isEmpty()) {
+      details.insert(QStringLiteral("dns"), splitCommaList(dns));
+      details.insert(QStringLiteral("ignoreAutoDns"), true);
+    }
+
+    *busy = true;
+    setEntryRowEnabled(safeName, false);
+    setEntryRowEnabled(safeIface, false);
+    if (safeMethod) safeMethod->setEnabled(false);
+    setEntryRowEnabled(safeIp, false);
+    setEntryRowEnabled(safeMask, false);
+    setEntryRowEnabled(safeGw, false);
+    setEntryRowEnabled(safeDns, false);
+    if (safeCancel) safeCancel->setEnabled(false);
+    if (safeCreate) {
+      safeCreate->setEnabled(false);
+      safeCreate->setText(QStringLiteral("Creating…"));
+    }
+    if (safeSpin) {
+      safeSpin->setVisible(true);
+      safeSpin->setSpinning(true);
+    }
+
+    safeBe->addWiredProfileAsync(
+        name, iface, details,
+        [safeWin, safeCard, safeName, safeIface, safeMethod, safeDns, safeSpin, safeCancel,
+         safeCreate, busy, relayoutForm, syncManualFields, showToast, name](bool ok, const QString& err) {
+          *busy = false;
+          if (ok) {
+            if (safeWin && safeCard) safeWin->hideOverlay();
+            if (safeWin && showToast) showToast(QStringLiteral("Created wired profile %1").arg(name));
+            return;
+          }
+          const QString msg = err.isEmpty()
+              ? QStringLiteral("Could not create wired profile")
+              : err;
+          if (safeCard) {
+            setEntryRowEnabled(safeName, true);
+            setEntryRowEnabled(safeIface, true);
+            if (safeMethod) safeMethod->setEnabled(true);
+            syncManualFields();
+            setEntryRowEnabled(safeDns, true);
+            if (safeCancel) safeCancel->setEnabled(true);
+            if (safeCreate) {
+              safeCreate->setEnabled(true);
+              safeCreate->setText(QStringLiteral("Create Profile"));
+            }
+            if (safeSpin) {
+              safeSpin->setSpinning(false);
+              safeSpin->setVisible(false);
+            }
+            if (safeName) {
+              safeName->setErrorText(msg);
+              relayoutAncestors(safeName);
+            }
+            relayoutForm();
+          }
+          if (safeWin && showToast) showToast(msg);
+        });
+  };
+
+  createBtn->setOnClick(submit);
+  nameRow->setOnApply([submit](const QString&) { submit(); });
+
+  presentModalCard(ctx.win, card, kWiredModalWidth);
+  if (auto* tf = nameRow->textField()) tf->focusInput();
+}
+
+void showVpnDetailsModal(PageContext& ctx, const QString& id, const QString& name,
+                         const QString& fallbackType, bool initialActive) {
+  if (!ctx.win || !ctx.backend) return;
+  auto* nm = ctx.backend->network();
+  QPointer<Window> safeWin(ctx.win);
+
+  FlexItem* body = nullptr;
+  auto* card = makeModalCard(ctx.win,
+                             name.isEmpty() ? QStringLiteral("VPN Details") : name,
+                             kVpnModalWidth, body);
+
+  auto* group = makeGroup(body);
+  auto* statusVal = addValueRow(group, QStringLiteral("Status"),
+                                initialActive ? QStringLiteral("Connected") : QStringLiteral("Disconnected"));
+  auto* typeVal = addValueRow(group, QStringLiteral("Type"), formatVpnType(fallbackType, {}));
+  auto* gwVal = addValueRow(group, QStringLiteral("Gateway"), QStringLiteral("Loading…"));
+  auto* ifaceVal = addValueRow(group, QStringLiteral("Interface"), QStringLiteral("—"));
+  auto* ipv4Val = addValueRow(group, QStringLiteral("IPv4 / Addresses"), QStringLiteral("—"));
+  auto* dnsVal = addValueRow(group, QStringLiteral("DNS Servers"), QStringLiteral("—"));
+
+  constexpr qreal kBtnR = Tokens::Radius::concentric(Tokens::Radius::Window, Tokens::Space::Md);
+  auto* footer = lerp::kit::ui::HStack()
+                     .justify(FlexJustify::End)
+                     .children(
+                         lerp::kit::ui::Button(QStringLiteral("Close"))
+                             .variant(ButtonVariant::Subtle)
+                             .font(Tokens::Type::BodySm, QFont::Medium)
+                             .controlHeight(Tokens::ControlSize::Md)
+                             .radius(kBtnR)
+                             .onClick([safeWin]() {
+                               if (safeWin) safeWin->hideOverlay();
+                             }))
+                     .get();
+  body->addChild(footer, 0.0);
+
+  QPointer<FlexItem> safeCard(card);
+  QPointer<Label> safeStatus(statusVal);
+  QPointer<Label> safeType(typeVal);
+  QPointer<Label> safeGw(gwVal);
+  QPointer<Label> safeIface(ifaceVal);
+  QPointer<Label> safeIpv4(ipv4Val);
+  QPointer<Label> safeDns(dnsVal);
+
+  QObject::connect(
+      nm, &NetworkBridge::vpnDetailsReady, card,
+      [id, fallbackType, safeCard, safeStatus, safeType, safeGw, safeIface, safeIpv4, safeDns](
+          const QString& gotId, const QVariantMap& info) {
+        if (gotId != id) return;
+        const bool found = info.value(QStringLiteral("found"), true).toBool();
+        if (!found) {
+          if (safeGw) safeGw->setText(QStringLiteral("Unavailable"));
+          return;
+        }
+        if (safeStatus) {
+          safeStatus->setText(info.value(QStringLiteral("active")).toBool()
+                                  ? QStringLiteral("Connected")
+                                  : QStringLiteral("Disconnected"));
+        }
+        if (safeType) {
+          const QString t = info.value(QStringLiteral("type"), fallbackType).toString();
+          const QString st = info.value(QStringLiteral("serviceType")).toString();
+          safeType->setText(formatVpnType(t, st));
+        }
+        if (safeGw) {
+          QString gw = info.value(QStringLiteral("remote")).toString().trimmed();
+          if (gw.isEmpty()) {
+            gw = info.value(QStringLiteral("endpoints")).toStringList().join(QStringLiteral(", "));
+          }
+          safeGw->setText(gw.isEmpty() ? QStringLiteral("—") : gw);
+        }
+        if (safeIface) {
+          const QString dev = info.value(QStringLiteral("device")).toString().trimmed();
+          safeIface->setText(dev.isEmpty() ? QStringLiteral("—") : dev);
+        }
+        if (safeIpv4) {
+          const QStringList addrs = info.value(QStringLiteral("addresses")).toStringList();
+          const QString ip = addrs.isEmpty()
+              ? info.value(QStringLiteral("ip")).toString().trimmed()
+              : addrs.join(QStringLiteral(", "));
+          safeIpv4->setText(ip.isEmpty() ? QStringLiteral("—") : ip);
+        }
+        if (safeDns) {
+          const QString dns = info.value(QStringLiteral("dns")).toStringList().join(QStringLiteral(", "));
+          safeDns->setText(dns.isEmpty() ? QStringLiteral("Automatic") : dns);
+        }
+        syncModalCardHeight(safeCard, kVpnModalWidth);
+      });
+
+  presentModalCard(ctx.win, card, kVpnModalWidth);
+  nm->refreshVpnDetails(id);
 }
 
 IconId wifiIconForStrength(int strength) {
