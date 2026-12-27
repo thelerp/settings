@@ -51,6 +51,9 @@ lerpkit_add_app(settings
     src/PagesDisplaySound.cpp
     src/PagesConnectivity.cpp
     src/PagesPowerInput.cpp
+    src/PagesShortcuts.cpp
+    src/PagesApps.cpp
+    src/PagesAccessibility.cpp
     src/PagesSystem.cpp
     src/PagesPlugins.cpp
   INCLUDES

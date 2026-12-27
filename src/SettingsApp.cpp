@@ -1,13 +1,13 @@
-// Pure C++23 Lerp System Settings on liblerpkit + native settings-core bridges.
-// Direct C++23 QtQuick scene graph on liblerpkit.
-// Full-height #121212 Sidebar inside OverlaySplitView + HeaderBar + PreferencesPage.
+// System Settings application shell and route host.
 #include "SettingsBackend.hpp"
 #include "SettingsPages.hpp"
 #include "SettingsUiHelpers.hpp"
 #include "lerp/kit/AppEntry.hpp"
 #include <lerp/kit/UI.hpp>
 
+#include <QHash>
 #include <QKeySequence>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVariantMap>
@@ -31,6 +31,14 @@ struct RouteDef {
   void (*builder)(FlexItem*, PageContext&) = nullptr;
 };
 
+struct SearchEntry {
+  QString label;
+  QString routeId;
+  QString badge;
+  IconId icon = IconId::Settings;
+  QString keywords;
+};
+
 struct HistoryEntry {
   QString routeId;
   QVariantMap props;
@@ -42,6 +50,7 @@ public:
       : m_pluginMode(pluginMode)
       , m_backend(new SettingsBackend(this)) {
     initRoutes();
+    initSearchIndex();
 
     WindowConfig cfg;
     cfg.title = QStringLiteral("Settings");
@@ -94,61 +103,65 @@ private:
     m_routes = {
         // Connectivity
         {QStringLiteral("wifi"), QStringLiteral("Wi-Fi"), QStringLiteral("Connectivity"), {}, false, IconId::Wifi,
-         QStringLiteral("wireless network internet ssid signal connect saved nearby hotspot"), &buildWifiPage},
+         QStringLiteral("wireless network internet ssid signal connect saved nearby hotspot hidden"), &buildWifiPage},
         {QStringLiteral("bluetooth"), QStringLiteral("Bluetooth"), QStringLiteral("Connectivity"), {}, false, IconId::Bluetooth,
          QStringLiteral("wireless audio headphones pairing devices adapter discoverable"), &buildBluetoothPage},
         {QStringLiteral("network"), QStringLiteral("Network"), QStringLiteral("Connectivity"), {}, false, IconId::Globe,
-         QStringLiteral("ethernet lan ip dns firewall airplane interfaces"), &buildNetworkPage},
+         QStringLiteral("ethernet wired lan ip ipv4 ipv6 dns gateway firewall airplane interfaces proxy"), &buildNetworkPage},
         {QStringLiteral("vpn"), QStringLiteral("VPN"), QStringLiteral("Connectivity"), {}, false, IconId::ShieldLock,
-         QStringLiteral("wireguard openvpn tunnel private network profile"), &buildVpnPage},
+         QStringLiteral("wireguard openvpn tunnel private network profile import"), &buildVpnPage},
 
         // Personalization
         {QStringLiteral("appearance"), QStringLiteral("Appearance"), QStringLiteral("Personalization"), {}, false, IconId::Palette,
          QStringLiteral("theme dark light system scarlet accent color glass vibrancy fonts sans serif monospace icon pack cursor theme size contrast"), &buildAppearancePage},
         {QStringLiteral("wallpaper"), QStringLiteral("Wallpaper"), QStringLiteral("Personalization"), {}, false, IconId::Wallpaper,
-         QStringLiteral("background desktop picture photo image gallery"), &buildWallpaperPage},
+         QStringLiteral("background desktop picture photo image gallery folder directory"), &buildWallpaperPage},
         {QStringLiteral("dock"), QStringLiteral("Desktop & Dock"), QStringLiteral("Personalization"), {}, false, IconId::Dock,
-         QStringLiteral("dock size autohide magnification position windows center"), &buildDockPage},
+         QStringLiteral("dock size autohide magnification position windows center pinned"), &buildDockPage},
+        {QStringLiteral("multitasking"), QStringLiteral("Multitasking"), QStringLiteral("Personalization"), {}, false, IconId::Layers,
+         QStringLiteral("multitasking hot corner active screen edges edge tiling workspaces dynamic fixed"), &buildMultitaskingPage},
         {QStringLiteral("menubar"), QStringLiteral("Menu Bar"), QStringLiteral("Personalization"), {}, false, IconId::Menubar,
          QStringLiteral("top bar clock battery wifi icons autohide screenshot recording"), &buildMenuBarPage},
         {QStringLiteral("spotlight"), QStringLiteral("Spotlight"), QStringLiteral("Personalization"), {}, false, IconId::Search,
-         QStringLiteral("search launcher files calculator clipboard commands"), &buildSpotlightPage},
+         QStringLiteral("search launcher files calculator clipboard commands locations providers"), &buildSpotlightPage},
+        {QStringLiteral("apps"), QStringLiteral("Apps"), QStringLiteral("Personalization"), {}, false, IconId::Grid,
+         QStringLiteral("apps applications installed default browser mail calendar music video photos files terminal"), &buildAppsPage},
 
         // Display & Sound
         {QStringLiteral("displays"), QStringLiteral("Displays"), QStringLiteral("Display & Sound"), {}, false, IconId::Monitor,
-         QStringLiteral("monitors screen resolution refresh rate hz scale brightness night shift arrangement"), &buildDisplaysPage},
+         QStringLiteral("monitors screen resolution refresh rate hz scale brightness night light shift arrangement vrr hdr bitdepth mirror color"), &buildDisplaysPage},
         {QStringLiteral("sound"), QStringLiteral("Sound"), QStringLiteral("Display & Sound"), {}, false, IconId::Volume,
-         QStringLiteral("audio output input speaker microphone volume balance mute pipewire"), &buildSoundPage},
+         QStringLiteral("audio output input speaker microphone volume balance mute pipewire overamplification test alert levels"), &buildSoundPage},
         {QStringLiteral("notifications"), QStringLiteral("Notifications"), QStringLiteral("Display & Sound"), {}, false, IconId::Bell,
-         QStringLiteral("alerts banners badges sounds previews history"), &buildNotificationsPage},
-        {QStringLiteral("focus"), QStringLiteral("Focus"), QStringLiteral("Display & Sound"), {}, false, IconId::Moon,
-         QStringLiteral("do not disturb dnd quiet silence keep awake caffeine"), &buildFocusPage},
+         QStringLiteral("alerts banners badges sounds previews history lock screen muted apps"), &buildNotificationsPage},
+        {QStringLiteral("wellbeing"), QStringLiteral("Wellbeing"), QStringLiteral("Display & Sound"), {}, false, IconId::Moon,
+         QStringLiteral("wellbeing focus do not disturb dnd quiet silence keep awake caffeine screen time grayscale break eyesight movement"), &buildWellbeingPage},
 
         // Power & Input
         {QStringLiteral("battery"), QStringLiteral("Battery & Power"), QStringLiteral("Power & Input"), {}, false, IconId::Battery,
-         QStringLiteral("battery power profile performance balanced saver gaming charge"), &buildBatteryPage},
+         QStringLiteral("battery power profile performance balanced saver gaming charge threshold button suspend"), &buildBatteryPage},
         {QStringLiteral("keyboard"), QStringLiteral("Keyboard"), QStringLiteral("Power & Input"), {}, false, IconId::Keyboard,
-         QStringLiteral("typing key repeat delay rate layouts xkb input shortcuts"), &buildKeyboardPage},
+         QStringLiteral("typing key repeat delay rate layouts xkb input compose shortcuts keybindings"), &buildKeyboardPage},
         {QStringLiteral("mouse"), QStringLiteral("Mouse"), QStringLiteral("Power & Input"), {}, false, IconId::Mouse,
-         QStringLiteral("pointer sensitivity speed acceleration scroll wheel"), &buildMousePage},
+         QStringLiteral("pointer sensitivity speed acceleration flat adaptive primary button left handed scroll wheel"), &buildMousePage},
         {QStringLiteral("trackpad"), QStringLiteral("Trackpad"), QStringLiteral("Power & Input"), {}, false, IconId::Trackpad,
          QStringLiteral("touchpad tap click natural scroll gestures swipe palm rejection"), &buildTrackpadPage},
         {QStringLiteral("printers"), QStringLiteral("Printers & Scanners"), QStringLiteral("Power & Input"), {}, false, IconId::Printer,
-         QStringLiteral("cups print queue paper scanner device"), &buildPrintersPage},
+         QStringLiteral("cups print queue paper scanner device add discover test page"), &buildPrintersPage},
 
         // Privacy & Security
         {QStringLiteral("lockscreen"), QStringLiteral("Lock Screen"), QStringLiteral("Privacy & Security"), {}, false, IconId::Lock,
          QStringLiteral("lock idle sleep screen timeout clock typography material"), &buildLockScreenPage},
         {QStringLiteral("privacy"), QStringLiteral("Privacy & Security"), QStringLiteral("Privacy & Security"), {}, false, IconId::Shield,
-         QStringLiteral("permissions camera microphone location firewall luks secure boot"), &buildPrivacyPage},
+         QStringLiteral("permissions camera microphone location firewall luks secure boot history trash temp"), &buildPrivacyPage},
         {QStringLiteral("users"), QStringLiteral("Users & Password"), QStringLiteral("Privacy & Security"), {}, false, IconId::Users,
-         QStringLiteral("account user password fingerprint biometrics fprintd login"), &buildUsersPage},
+         QStringLiteral("account user password fingerprint biometrics fprintd login enroll"), &buildUsersPage},
 
         // System
         {QStringLiteral("accessibility"), QStringLiteral("Accessibility"), QStringLiteral("System"), {}, false, IconId::Accessibility,
-         QStringLiteral("vision contrast reduce motion transparency cursor mono audio zoom orca"), &buildAccessibilityPage},
+         QStringLiteral("vision seeing hearing typing pointing zoom contrast reduce motion transparency cursor mono audio orca sticky slow bounce keys invert"), &buildAccessibilityPage},
         {QStringLiteral("general"), QStringLiteral("System"), QStringLiteral("System"), {}, false, IconId::Settings,
-         QStringLiteral("about hardware cpu gpu memory disk storage updates lerp desktop release channel rollback doctor lerp-up date time language ssh reset"), &buildSystemAboutPage},
+         QStringLiteral("about hardware model firmware hostname cpu gpu memory disk storage updates lerp desktop release channel rollback doctor lerp-up date time timezone language region ssh reset"), &buildSystemAboutPage},
         {QStringLiteral("plugins"), QStringLiteral("Plugins"), QStringLiteral("System"), {}, false, IconId::Plugins,
          QStringLiteral("extensions addons modules reload widgets"), &buildPluginsPage},
 
@@ -157,16 +170,121 @@ private:
          true, IconId::Wifi, QStringLiteral("wifi ip address dns gateway mac dhcp autoconnect forget"), &buildWifiDetailsPage},
         {QStringLiteral("bt-device"), QStringLiteral("Bluetooth Device"), QStringLiteral("Connectivity"), QStringLiteral("bluetooth"),
          true, IconId::Bluetooth, QStringLiteral("bluetooth device mac address trusted pair forget"), &buildBluetoothDevicePage},
+        {QStringLiteral("network-proxy"), QStringLiteral("Network Proxy"), QStringLiteral("Connectivity"), QStringLiteral("network"),
+         true, IconId::Globe, QStringLiteral("proxy pac autoconfig http https socks manual network"), &buildNetworkProxyPage},
         {QStringLiteral("dock-apps"), QStringLiteral("Pinned Dock Apps"), QStringLiteral("Personalization"), QStringLiteral("dock"),
-         true, IconId::Dock, QStringLiteral("dock pinned apps folders reset"), &buildDockAppsPage},
+         true, IconId::Dock, QStringLiteral("dock pinned apps folders reset reorder"), &buildDockAppsPage},
         {QStringLiteral("control-center"), QStringLiteral("Control Centre"), QStringLiteral("Personalization"), QStringLiteral("menubar"),
          true, IconId::Sliders, QStringLiteral("control centre modules tiles toggles"), &buildControlCenterPage},
+        {QStringLiteral("spotlight-locations"), QStringLiteral("Search Locations"), QStringLiteral("Personalization"), QStringLiteral("spotlight"),
+         true, IconId::Folder, QStringLiteral("spotlight search locations folders directories indexing"), &buildSpotlightLocationsPage},
+        {QStringLiteral("default-apps"), QStringLiteral("Default Apps"), QStringLiteral("Personalization"), QStringLiteral("apps"),
+         true, IconId::Star, QStringLiteral("default apps web browser mail email calendar music audio video photos images files terminal"), &buildDefaultAppsPage},
         {QStringLiteral("display-monitor"), QStringLiteral("Display Arrangement"), QStringLiteral("Display & Sound"), QStringLiteral("displays"),
-         true, IconId::Monitor, QStringLiteral("monitor rotation transform position arrangement"), &buildDisplayDetailPage},
+         true, IconId::Monitor, QStringLiteral("monitor rotation transform position arrangement hdr vrr bitdepth mirror"), &buildDisplayDetailPage},
+        {QStringLiteral("color"), QStringLiteral("Color Profiles"), QStringLiteral("Display & Sound"), QStringLiteral("displays"),
+         true, IconId::Palette, QStringLiteral("color profile icc calibration colord display printer"), &buildColorPage},
+        {QStringLiteral("sound-levels"), QStringLiteral("Volume Levels"), QStringLiteral("Display & Sound"), QStringLiteral("sound"),
+         true, IconId::Sliders, QStringLiteral("volume levels mixer per app application streams audio"), &buildSoundLevelsPage},
+        {QStringLiteral("sound-alerts"), QStringLiteral("Alert Sound"), QStringLiteral("Display & Sound"), QStringLiteral("sound"),
+         true, IconId::Bell, QStringLiteral("alert sound chime notification tone audio"), &buildSoundAlertsPage},
+        {QStringLiteral("keyboard-shortcuts"), QStringLiteral("Keyboard Shortcuts"), QStringLiteral("Power & Input"), QStringLiteral("keyboard"),
+         true, IconId::Command, QStringLiteral("keyboard shortcuts keybindings hotkeys custom bindings"), &buildKeyboardShortcutsPage},
+        {QStringLiteral("privacy-history"), QStringLiteral("File History & Trash"), QStringLiteral("Privacy & Security"), QStringLiteral("privacy"),
+         true, IconId::Trash, QStringLiteral("file history recent trash empty temporary temp cache cleanup delete"), &buildPrivacyHistoryPage},
+        {QStringLiteral("a11y-seeing"), QStringLiteral("Seeing"), QStringLiteral("System"), QStringLiteral("accessibility"),
+         true, IconId::Eye, QStringLiteral("seeing vision high contrast invert colors reduced motion screen reader orca"), &buildA11ySeeingPage},
+        {QStringLiteral("a11y-hearing"), QStringLiteral("Hearing"), QStringLiteral("System"), QStringLiteral("accessibility"),
+         true, IconId::Headphones, QStringLiteral("hearing mono audio visual alerts flash screen"), &buildA11yHearingPage},
+        {QStringLiteral("a11y-typing"), QStringLiteral("Typing"), QStringLiteral("System"), QStringLiteral("accessibility"),
+         true, IconId::Keyboard, QStringLiteral("typing sticky keys slow keys bounce keys screen keyboard osk cursor blink"), &buildA11yTypingPage},
+        {QStringLiteral("a11y-pointing"), QStringLiteral("Pointing & Clicking"), QStringLiteral("System"), QStringLiteral("accessibility"),
+         true, IconId::Mouse, QStringLiteral("pointing clicking locate pointer mouse keys double click"), &buildA11yPointingPage},
+        {QStringLiteral("a11y-zoom"), QStringLiteral("Zoom"), QStringLiteral("System"), QStringLiteral("accessibility"),
+         true, IconId::ZoomIn, QStringLiteral("zoom magnifier magnification scroll keyboard rigid"), &buildA11yZoomPage},
+        {QStringLiteral("date-time"), QStringLiteral("Date & Time"), QStringLiteral("System"), QStringLiteral("general"),
+         true, IconId::Clock, QStringLiteral("date time timezone time zone ntp automatic 24h clock week numbers"), &buildDateTimePage},
+        {QStringLiteral("region"), QStringLiteral("Region & Language"), QStringLiteral("System"), QStringLiteral("general"),
+         true, IconId::Globe, QStringLiteral("region language locale formats measurement week monday"), &buildRegionPage},
         {QStringLiteral("login-items"), QStringLiteral("Login Items & Extensions"), QStringLiteral("System"), QStringLiteral("general"),
-         true, IconId::Power, QStringLiteral("autostart startup login items services systemd"), &buildLoginItemsPage},
+         true, IconId::Power, QStringLiteral("autostart startup login items boot apps services systemd"), &buildLoginItemsPage},
         {QStringLiteral("diagnostics"), QStringLiteral("Configuration Health"), QStringLiteral("System"), QStringLiteral("general"),
          true, IconId::Info, QStringLiteral("diagnostics config health schema store"), &buildDiagnosticsPage},
+    };
+  }
+
+  void initSearchIndex() {
+    m_searchIndex = {
+        {QStringLiteral("DNS & IP Configuration"), QStringLiteral("network"), QStringLiteral("Network"), IconId::Globe,
+         QStringLiteral("dns ip ipv4 ipv6 dhcp static gateway subnet wired ethernet")},
+        {QStringLiteral("Network Proxy"), QStringLiteral("network-proxy"), QStringLiteral("Network"), IconId::Globe,
+         QStringLiteral("proxy pac autoconfig http https socks manual automatic")},
+        {QStringLiteral("Hidden Wi-Fi Network"), QStringLiteral("wifi"), QStringLiteral("Wi-Fi"), IconId::Wifi,
+         QStringLiteral("hidden wifi wireless ssid connect password")},
+        {QStringLiteral("Import VPN Profile"), QStringLiteral("vpn"), QStringLiteral("VPN"), IconId::ShieldLock,
+         QStringLiteral("vpn wireguard openvpn import tunnel profile")},
+        {QStringLiteral("Overamplification"), QStringLiteral("sound"), QStringLiteral("Sound"), IconId::Volume,
+         QStringLiteral("overamplification boost 150 loud volume maximum")},
+        {QStringLiteral("Audio Balance"), QStringLiteral("sound"), QStringLiteral("Sound"), IconId::Volume,
+         QStringLiteral("balance left right stereo channels speaker test")},
+        {QStringLiteral("App Volume Levels"), QStringLiteral("sound-levels"), QStringLiteral("Sound"), IconId::Sliders,
+         QStringLiteral("volume levels mixer per app streams playback recording")},
+        {QStringLiteral("Alert Sound"), QStringLiteral("sound-alerts"), QStringLiteral("Sound"), IconId::Bell,
+         QStringLiteral("alert sound chime notification bell tone")},
+        {QStringLiteral("HDR & 10-bit Color Depth"), QStringLiteral("displays"), QStringLiteral("Displays"), IconId::Monitor,
+         QStringLiteral("hdr bitdepth 10-bit 8-bit vrr variable refresh rate freesync adaptive sync mirror")},
+        {QStringLiteral("Night Light & Schedule"), QStringLiteral("displays"), QStringLiteral("Displays"), IconId::Sun,
+         QStringLiteral("night light shift warm color temperature schedule sunset")},
+        {QStringLiteral("Color Profiles (ICC)"), QStringLiteral("color"), QStringLiteral("Displays"), IconId::Palette,
+         QStringLiteral("color icc profile calibration colord display")},
+        {QStringLiteral("Mouse Acceleration"), QStringLiteral("mouse"), QStringLiteral("Mouse"), IconId::Mouse,
+         QStringLiteral("acceleration flat adaptive pointer speed sensitivity")},
+        {QStringLiteral("Primary Mouse Button"), QStringLiteral("mouse"), QStringLiteral("Mouse"), IconId::Mouse,
+         QStringLiteral("primary button left handed right mouse click")},
+        {QStringLiteral("Compose Key & XKB Options"), QStringLiteral("keyboard"), QStringLiteral("Keyboard"), IconId::Keyboard,
+         QStringLiteral("compose key xkb options caps lock accents special characters")},
+        {QStringLiteral("Keyboard Shortcuts"), QStringLiteral("keyboard-shortcuts"), QStringLiteral("Keyboard"), IconId::Command,
+         QStringLiteral("shortcuts keybindings hotkeys custom bindings")},
+        {QStringLiteral("File History & Trash"), QStringLiteral("privacy-history"), QStringLiteral("Privacy"), IconId::Trash,
+         QStringLiteral("trash recent files history temp temporary cache cleanup delete")},
+        {QStringLiteral("Timezone & Automatic Time"), QStringLiteral("date-time"), QStringLiteral("System"), IconId::Clock,
+         QStringLiteral("timezone time zone clock date 24h ntp automatic week")},
+        {QStringLiteral("Region & Language"), QStringLiteral("region"), QStringLiteral("System"), IconId::Globe,
+         QStringLiteral("language locale region formats calendar")},
+        {QStringLiteral("Fingerprint & Biometrics"), QStringLiteral("users"), QStringLiteral("Users"), IconId::Fingerprint,
+         QStringLiteral("fingerprint biometrics fprintd enroll touch id")},
+        {QStringLiteral("Change Password"), QStringLiteral("users"), QStringLiteral("Users"), IconId::Key,
+         QStringLiteral("password change account login credentials")},
+        {QStringLiteral("Device Hostname & Hardware"), QStringLiteral("general"), QStringLiteral("System"), IconId::Info,
+         QStringLiteral("hostname device name computer model firmware bios hardware about")},
+        {QStringLiteral("Autostart & Login Items"), QStringLiteral("login-items"), QStringLiteral("System"), IconId::Power,
+         QStringLiteral("autostart startup login items boot apps services")},
+        {QStringLiteral("Screen Time & Grayscale"), QStringLiteral("wellbeing"), QStringLiteral("Wellbeing"), IconId::Moon,
+         QStringLiteral("grayscale screen time limit break eyesight movement reminder focus dnd")},
+        {QStringLiteral("Sticky, Slow & Bounce Keys"), QStringLiteral("a11y-typing"), QStringLiteral("Accessibility"), IconId::Keyboard,
+         QStringLiteral("sticky keys slow keys bounce keys typing screen keyboard osk")},
+        {QStringLiteral("Desktop Zoom & Magnifier"), QStringLiteral("a11y-zoom"), QStringLiteral("Accessibility"), IconId::ZoomIn,
+         QStringLiteral("zoom magnifier magnification scroll shortcut")},
+        {QStringLiteral("Invert Colors & High Contrast"), QStringLiteral("a11y-seeing"), QStringLiteral("Accessibility"), IconId::Eye,
+         QStringLiteral("invert colors high contrast seeing vision screen reader orca")},
+        {QStringLiteral("Visual Alerts & Mono Audio"), QStringLiteral("a11y-hearing"), QStringLiteral("Accessibility"), IconId::Headphones,
+         QStringLiteral("visual alerts mono audio hearing flash screen")},
+        {QStringLiteral("Locate Pointer & Mouse Keys"), QStringLiteral("a11y-pointing"), QStringLiteral("Accessibility"), IconId::Mouse,
+         QStringLiteral("locate pointer mouse keys double click pointing")},
+        {QStringLiteral("Default Apps"), QStringLiteral("default-apps"), QStringLiteral("Apps"), IconId::Star,
+         QStringLiteral("default apps browser web mail calendar music video photos files terminal")},
+        {QStringLiteral("Hot Corner & Edge Tiling"), QStringLiteral("multitasking"), QStringLiteral("Multitasking"), IconId::Layers,
+         QStringLiteral("hot corner edge tiling workspaces multitasking active screen")},
+        {QStringLiteral("Spotlight Search Locations"), QStringLiteral("spotlight-locations"), QStringLiteral("Spotlight"), IconId::Folder,
+         QStringLiteral("search locations spotlight folders indexing")},
+        {QStringLiteral("Pinned Dock Apps"), QStringLiteral("dock-apps"), QStringLiteral("Dock"), IconId::Dock,
+         QStringLiteral("pinned dock apps reorder")},
+        {QStringLiteral("Add Printer & Test Page"), QStringLiteral("printers"), QStringLiteral("Printers"), IconId::Printer,
+         QStringLiteral("add printer discover test page cups scanner")},
+        {QStringLiteral("Custom Wallpaper Folder"), QStringLiteral("wallpaper"), QStringLiteral("Wallpaper"), IconId::Wallpaper,
+         QStringLiteral("wallpaper directory folder custom pictures")},
+        {QStringLiteral("Power Button Action"), QStringLiteral("battery"), QStringLiteral("Power"), IconId::Power,
+         QStringLiteral("power button suspend hibernate shutdown battery")},
     };
   }
 
@@ -179,7 +297,13 @@ private:
     else if (id == QLatin1String("lock")) id = QStringLiteral("lockscreen");
     else if (id == QLatin1String("bar")) id = QStringLiteral("menubar");
     else if (id == QLatin1String("controlcenter")) id = QStringLiteral("control-center");
-    else if (id == QLatin1String("apps")) id = QStringLiteral("dock-apps");
+    else if (id == QLatin1String("focus")) id = QStringLiteral("wellbeing");
+    else if (id == QLatin1String("shortcuts")) id = QStringLiteral("keyboard-shortcuts");
+    else if (id == QLatin1String("proxy")) id = QStringLiteral("network-proxy");
+    else if (id == QLatin1String("datetime")) id = QStringLiteral("date-time");
+    else if (id == QLatin1String("language")) id = QStringLiteral("region");
+    else if (id == QLatin1String("defaults")) id = QStringLiteral("default-apps");
+    else if (id == QLatin1String("trash") || id == QLatin1String("history")) id = QStringLiteral("privacy-history");
 
     for (const auto& r : m_routes) {
       if (r.id == id) return &r;
@@ -193,7 +317,8 @@ private:
                                      Tokens::ControlSize::Sm, 15.0, ButtonVariant::Ghost);
     m_sidebar = lerp::kit::ui::Sidebar()
                     .onSelected([this](const QString& id) {
-                      openRoute(id, {}, true);
+                      const QString target = m_searchItemRouteMap.value(id, id);
+                      openRoute(target, {}, true);
                       if (m_split && m_split->isCollapsed()) m_split->setShowSidebar(false);
                     })
                     .also([this, searchBtn](Sidebar* sb) {
@@ -231,8 +356,8 @@ private:
     }, Tokens::ControlSize::Sm, 16.0, ButtonVariant::Ghost);
     m_sidebarToggleBtn->setVisibleInLayout(false);
 
-    m_backBtn = makeIconButton(IconId::ChevL, [this]() { goBackOrParent(); },
-                               Tokens::ControlSize::Sm, 17.0, ButtonVariant::Ghost);
+    m_backBtn = makeIconButton(IconId::ChevL, [this]() { goToParent(); },
+                               Tokens::ControlSize::Sm, 15.0, ButtonVariant::Ghost);
     m_backBtn->setVisibleInLayout(false);
 
     auto* rightCol = lerp::kit::ui::VStack()
@@ -243,13 +368,7 @@ private:
                                  .attachTo(m_win, /*showControls=*/true)
                                  .left(
                                      lerp::kit::ui::Child(m_sidebarToggleBtn, 0.0),
-                                     lerp::kit::ui::Child(m_backBtn, 0.0),
-                                     lerp::kit::ui::BreadcrumbBar()
-                                         .also([](BreadcrumbBar* b) { b->setVisibleInLayout(false); })
-                                         .onCrumbClicked([this](int, const QString& id) {
-                                           if (!id.isEmpty() && id != activeRouteId()) openRoute(id, {}, true);
-                                         })
-                                         .ref(m_breadcrumbs))
+                                     lerp::kit::ui::Child(m_backBtn, 0.0))
                                  .center(
                                      lerp::kit::ui::WindowTitle(QStringLiteral("Appearance"))
                                          .ref(m_windowTitle))
@@ -368,22 +487,50 @@ private:
     m_lastSidebarQuery = m_searchQuery;
 
     m_sidebar->clear();
+    m_searchItemRouteMap.clear();
 
-    QString lastGroup;
-    for (const auto& r : m_routes) {
-      if (m_searchQuery.isEmpty()) {
+    if (m_searchQuery.isEmpty()) {
+      QString lastGroup;
+      for (const auto& r : m_routes) {
         if (r.hidden) continue;
-      } else {
-        const QString hay = (r.title + QLatin1Char(' ') + r.group + QLatin1Char(' ') + r.keywords).toLower();
-        if (!hay.contains(m_searchQuery)) continue;
+        if (r.group != lastGroup) {
+          m_sidebar->addSection({});
+          lastGroup = r.group;
+        }
+        m_sidebar->addItem({r.id, r.title, r.icon, {}});
       }
+      syncSidebarSelection();
+      return;
+    }
 
-      if (m_searchQuery.isEmpty() && r.group != lastGroup) {
-        m_sidebar->addSection({});
-        lastGroup = r.group;
+    // Setting-level matches first so searching e.g. "DNS", "Overamplification", "Sticky Keys"
+    // surfaces direct setting hits at the top, followed by matching pages.
+    QSet<QString> seenTitles;
+    bool addedSettingHeader = false;
+    for (std::size_t i = 0; i < m_searchIndex.size(); ++i) {
+      const auto& entry = m_searchIndex[i];
+      const QString hay = (entry.label + QLatin1Char(' ') + entry.badge + QLatin1Char(' ') + entry.keywords).toLower();
+      if (!hay.contains(m_searchQuery)) continue;
+      if (!addedSettingHeader) {
+        m_sidebar->addSection(QStringLiteral("Settings"));
+        addedSettingHeader = true;
       }
+      const QString itemId = QStringLiteral("search:%1").arg(i);
+      m_searchItemRouteMap.insert(itemId, entry.routeId);
+      seenTitles.insert(entry.label.toLower());
+      m_sidebar->addItem({itemId, entry.label, entry.icon, entry.badge});
+    }
 
-      m_sidebar->addItem({r.id, r.title, r.icon, {}});
+    bool addedPageHeader = false;
+    for (const auto& r : m_routes) {
+      const QString hay = (r.title + QLatin1Char(' ') + r.group + QLatin1Char(' ') + r.keywords).toLower();
+      if (!hay.contains(m_searchQuery)) continue;
+      if (seenTitles.contains(r.title.toLower())) continue;
+      if (!addedPageHeader) {
+        m_sidebar->addSection(QStringLiteral("Pages"));
+        addedPageHeader = true;
+      }
+      m_sidebar->addItem({r.id, r.title, r.icon, r.group});
     }
 
     syncSidebarSelection();
@@ -431,6 +578,20 @@ private:
     });
   }
 
+  void goToParent() {
+    const RouteDef* r = findRoute(activeRouteId());
+    if (!r || r->parentId.isEmpty()) {
+      goBackOrParent();
+      return;
+    }
+    if (m_histPos > 0 && m_history[static_cast<std::size_t>(m_histPos - 1)].routeId == r->parentId) {
+      --m_histPos;
+      renderActiveRoute();
+      return;
+    }
+    openRoute(r->parentId, {}, true);
+  }
+
   void goBackOrParent() {
     if (m_histPos > 0) {
       --m_histPos;
@@ -463,24 +624,10 @@ private:
     m_pageScope = new QObject(this);
 
     const RouteDef* parent = r->parentId.isEmpty() ? nullptr : findRoute(r->parentId);
-    const bool showBack = (m_histPos > 0 || parent != nullptr);
-    m_backBtn->setVisibleInLayout(showBack);
-
-    if (parent) {
-      m_breadcrumbs->setCrumbs({
-          {parent->id, parent->title, parent->icon},
-          {r->id, r->title, IconId::None},
-      });
-      m_breadcrumbs->setVisibleInLayout(true);
-      m_windowTitle->setTitle({});
-      m_windowTitle->setSubtitle({});
-      m_windowTitle->setVisibleInLayout(false);
-    } else {
-      m_breadcrumbs->setVisibleInLayout(false);
-      m_windowTitle->setTitle(r->title);
-      m_windowTitle->setSubtitle(r->group);
-      m_windowTitle->setVisibleInLayout(true);
-    }
+    m_backBtn->setVisibleInLayout(parent != nullptr);
+    m_windowTitle->setTitle(r->title);
+    m_windowTitle->setSubtitle({});
+    m_windowTitle->setVisibleInLayout(true);
 
     m_win->setTitle(r->title + QStringLiteral(" — Settings"));
 
@@ -523,6 +670,8 @@ private:
   QObject* m_pageScope = nullptr;
 
   std::vector<RouteDef> m_routes;
+  std::vector<SearchEntry> m_searchIndex;
+  QHash<QString, QString> m_searchItemRouteMap;
   std::vector<HistoryEntry> m_history;
   int m_histPos = -1;
   QString m_searchQuery;
@@ -537,7 +686,6 @@ private:
   HeaderBar* m_headerBar = nullptr;
   Button* m_sidebarToggleBtn = nullptr;
   Button* m_backBtn = nullptr;
-  BreadcrumbBar* m_breadcrumbs = nullptr;
   WindowTitle* m_windowTitle = nullptr;
 
   PreferencesPage* m_page = nullptr;
