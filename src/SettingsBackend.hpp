@@ -239,6 +239,21 @@ public:
                              std::function<void(bool ok, const QString& err)> cb);
 
   // Privacy & Cleanup
+  QVariantMap privacyStorageSummary() const;
+  void privacyStorageSummaryAsync(std::function<void(const QVariantMap&)> onReady);
+  void clearFileHistoryAsync(std::function<void(bool ok)> cb);
+  void emptyTrashAsync(std::function<void(bool ok)> cb);
+  void deleteTempFilesAsync(std::function<void(bool ok, int removedCount)> cb);
+
+  // Users (Password & Fingerprint Enrollment)
+  void changePasswordAsync(const QString& currentPw, const QString& newPw,
+                           std::function<void(bool ok, const QString& err)> cb);
+  void enrollFingerprintAsync(const QString& user, const QString& finger,
+                              std::function<void(const QString& line)> onProgress,
+                              std::function<void(bool ok, const QString& err)> onDone);
+  void cancelFingerprintEnroll();
+
+  // Printers
 signals:
   void displayPreviewChanged(bool active, int secondsLeft, const QString& token);
   void monitorsReady();

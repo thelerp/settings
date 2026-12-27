@@ -2340,5 +2340,204 @@ void SettingsBackend::applyGlobalProxyAsync(bool enabled, const QString& mode, c
 }
 
 // Privacy & Cleanup
+QVariantMap SettingsBackend::privacyStorageSummary() const {
+  return computePrivacyStorageSummary(xdgDataHome(), xdgCacheHome());
+}
+
+void SettingsBackend::privacyStorageSummaryAsync(std::function<void(const QVariantMap&)> onReady) {
+  const QString dataHome = xdgDataHome();
+  const QString cacheHome = xdgCacheHome();
+  runAsync(
+      [dataHome, cacheHome]() { return computePrivacyStorageSummary(dataHome, cacheHome); },
+      [onReady = std::move(onReady)](SettingsBackend*, const QVariantMap& summary) {
+        if (onReady) onReady(summary);
+      });
+}
+
+void SettingsBackend::clearFileHistoryAsync(std::function<void(bool ok)> cb) {
+  const QString path = xdgDataHome() + QStringLiteral("/recently-used.xbel");
+  runAsync(
+      [path]() {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        static const QByteArray kEmptyXbel =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<xbel version=\"1.0\"\n"
+            "      xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\"\n"
+            "      xmlns:mime=\"http://www.freedesktop.org/standards/shared-mime-info\">\n"
+            "</xbel>\n";
+        return writeAtomicBytes(path, kEmptyXbel);
+      },
+      [cb = std::move(cb)](SettingsBackend*, bool ok) {
+        if (cb) cb(ok);
+      });
+}
+
+void SettingsBackend::emptyTrashAsync(std::function<void(bool ok)> cb) {
+  const QString filesDir = xdgDataHome() + QStringLiteral("/Trash/files");
+  const QString infoDir = xdgDataHome() + QStringLiteral("/Trash/info");
+  runAsync(
+      [filesDir, infoDir]() {
+        const bool okFiles = clearDirectoryEntries(filesDir);
+        const bool okInfo = clearDirectoryEntries(infoDir);
+        return okFiles && okInfo;
+      },
+      [cb = std::move(cb)](SettingsBackend*, bool ok) {
+        if (cb) cb(ok);
+      });
+}
+
+void SettingsBackend::deleteTempFilesAsync(std::function<void(bool ok, int removedCount)> cb) {
+  const QString thumbsDir = xdgCacheHome() + QStringLiteral("/thumbnails");
+  runAsync(
+      [thumbsDir]() -> std::pair<bool, int> {
+        int removed = 0;
+        const bool ok = clearDirectoryEntries(thumbsDir, &removed);
+        return {ok, removed};
+      },
+      [cb = std::move(cb)](SettingsBackend*, const std::pair<bool, int>& res) {
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+// Users (Password & Fingerprint Enrollment)
+void SettingsBackend::changePasswordAsync(const QString& currentPw, const QString& newPw,
+                                          std::function<void(bool ok, const QString& err)> cb) {
+  auto hasInvalidPwChar = [](const QString& s) {
+    return s.contains(QLatin1Char('\n')) || s.contains(QLatin1Char('\r')) || s.contains(QLatin1Char('\0'));
+  };
+  if (newPw.isEmpty() || hasInvalidPwChar(newPw) || hasInvalidPwChar(currentPw)) {
+    if (cb) cb(false, QStringLiteral("Invalid password"));
+    return;
+  }
+
+  const QString user = currentUserName().trimmed();
+  if (!isSafeIdentifier(user)) {
+    if (cb) cb(false, QStringLiteral("Could not determine current user"));
+    return;
+  }
+
+  const QString envUser = qEnvironmentVariable("USER").trimmed();
+  const bool useSelfPasswd = !currentPw.isEmpty() && !envUser.isEmpty() && user == envUser;
+
+  runAsync(
+      [user, curPw = currentPw, nextPw = newPw, useSelfPasswd]() mutable -> std::pair<bool, QString> {
+        ScopedStringScrubber curGuard{curPw};
+        ScopedStringScrubber nextGuard{nextPw};
+
+        if (useSelfPasswd) {
+          QString err;
+          const bool ok = runPasswdViaPty(curPw, nextPw, err);
+          return {ok, ok ? QString() : err};
+        }
+
+        const QString pkexecExe = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+        const QString chpasswdExe = QStandardPaths::findExecutable(QStringLiteral("chpasswd"));
+        if (pkexecExe.isEmpty() || chpasswdExe.isEmpty()) {
+          return {false, QStringLiteral("Password change requires pkexec and chpasswd")};
+        }
+
+        QByteArray stdinPayload = (user + QLatin1Char(':') + nextPw + QLatin1Char('\n')).toUtf8();
+        ScopedByteScrubber payloadGuard{stdinPayload};
+        const ProcessResult res = runProcessSync(pkexecExe, {chpasswdExe}, 60000, &stdinPayload);
+        const bool ok = res.ok();
+        return {ok, ok ? QString() : QStringLiteral("Password change failed or was cancelled")};
+      },
+      [cb = std::move(cb)](SettingsBackend*, const std::pair<bool, QString>& res) {
+        if (cb) cb(res.first, res.second);
+      });
+}
+
+void SettingsBackend::cancelFingerprintEnroll() {
+  QProcess* proc = m_fprintProc.data();
+  m_fprintProc = nullptr;
+  if (!proc) return;
+  proc->disconnect();
+  if (proc->state() != QProcess::NotRunning) {
+    proc->terminate();
+    if (!proc->waitForFinished(300)) {
+      proc->kill();
+      proc->waitForFinished(200);
+    }
+  }
+  proc->deleteLater();
+}
+
+void SettingsBackend::enrollFingerprintAsync(const QString& user, const QString& finger,
+                                             std::function<void(const QString& line)> onProgress,
+                                             std::function<void(bool ok, const QString& err)> onDone) {
+  const QString cleanFinger = finger.trimmed().isEmpty() ? QStringLiteral("right-index-finger") : finger.trimmed();
+  const QString cleanUser = user.trimmed();
+  if (!isSafeIdentifier(cleanFinger) || (!cleanUser.isEmpty() && !isSafeIdentifier(cleanUser))) {
+    if (onDone) onDone(false, QStringLiteral("Invalid fingerprint enrollment arguments"));
+    return;
+  }
+
+  const QString exe = QStandardPaths::findExecutable(QStringLiteral("fprintd-enroll"));
+  if (exe.isEmpty()) {
+    if (onDone) onDone(false, QStringLiteral("fprintd-enroll is not installed"));
+    return;
+  }
+
+  cancelFingerprintEnroll();
+
+  auto* proc = new QProcess(this);
+  m_fprintProc = proc;
+  auto doneFlag = std::make_shared<bool>(false);
+  auto stdoutBuf = std::make_shared<QByteArray>();
+  auto stderrBuf = std::make_shared<QString>();
+
+  auto emitLines = [stdoutBuf, onProgress](const QByteArray& chunk) {
+    stdoutBuf->append(chunk);
+    while (true) {
+      const qsizetype nl = stdoutBuf->indexOf('\n');
+      if (nl < 0) break;
+      const QString line = QString::fromUtf8(stdoutBuf->left(nl)).trimmed();
+      stdoutBuf->remove(0, nl + 1);
+      if (!line.isEmpty() && onProgress) onProgress(line);
+    }
+  };
+
+  connect(proc, &QProcess::readyReadStandardOutput, this, [proc, emitLines]() {
+    emitLines(proc->readAllStandardOutput());
+  });
+  connect(proc, &QProcess::readyReadStandardError, this, [proc, stderrBuf, emitLines]() {
+    const QByteArray errChunk = proc->readAllStandardError();
+    stderrBuf->append(QString::fromUtf8(errChunk));
+    emitLines(errChunk);
+  });
+  connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+          [this, proc, doneFlag, stdoutBuf, stderrBuf, onProgress, onDone](int code, QProcess::ExitStatus status) mutable {
+            if (*doneFlag) return;
+            *doneFlag = true;
+            if (m_fprintProc == proc) m_fprintProc = nullptr;
+            if (!stdoutBuf->isEmpty()) {
+              const QString rem = QString::fromUtf8(*stdoutBuf).trimmed();
+              stdoutBuf->clear();
+              if (!rem.isEmpty() && onProgress) onProgress(rem);
+            }
+            const bool ok = (status == QProcess::NormalExit && code == 0);
+            const QString err = ok ? QString()
+                                   : (stderrBuf->trimmed().isEmpty()
+                                          ? QStringLiteral("Fingerprint enrollment did not complete")
+                                          : stderrBuf->trimmed());
+            proc->deleteLater();
+            if (onDone) onDone(ok, err);
+          });
+  connect(proc, &QProcess::errorOccurred, this,
+          [this, proc, doneFlag, onDone](QProcess::ProcessError errCode) mutable {
+            if (errCode != QProcess::FailedToStart || *doneFlag) return;
+            *doneFlag = true;
+            if (m_fprintProc == proc) m_fprintProc = nullptr;
+            const QString err = proc->errorString();
+            proc->deleteLater();
+            if (onDone) onDone(false, err);
+          });
+
+  QStringList args = {QStringLiteral("-f"), cleanFinger};
+  if (!cleanUser.isEmpty()) args << cleanUser;
+  proc->start(exe, args);
+}
+
+// Printers
 
 } // namespace lerp::settings
