@@ -1503,19 +1503,54 @@ void buildBluetoothDevicePage(FlexItem* root, PageContext& ctx) {
 void buildNetworkPage(FlexItem* root, PageContext& ctx) {
   auto* nm = ctx.backend->network();
   auto* fw = ctx.backend->firewall();
+  QPointer<NetworkBridge> safeNm(nm);
+  QPointer<FirewallBridge> safeFw(fw);
+  QPointer<SettingsBackend> safeBe(ctx.backend);
 
+  auto suggestedWiredIface = std::make_shared<QString>();
+  auto* addProfileBtn = makeActionButton(
+      QStringLiteral("Add Profile…"), ButtonVariant::Utility,
+      [ctx, suggestedWiredIface]() mutable {
+        showAddWiredProfileDialog(ctx, *suggestedWiredIface);
+      },
+      Tokens::ControlSize::Sm);
   auto* refBtn = makeActionButton(QStringLiteral("Refresh"), ButtonVariant::Utility,
-                                  [nm]() { nm->refreshServices(); }, Tokens::ControlSize::Sm);
-  auto* svcGroup = makeGroup(root, QStringLiteral("Network Services"), refBtn);
+                                  [safeNm]() {
+                                    if (safeNm) safeNm->refreshServices();
+                                  },
+                                  Tokens::ControlSize::Sm);
+  auto* svcHeaderSuffix = lerp::kit::ui::HStack()
+                              .align(FlexAlign::Center)
+                              .spacing(Tokens::Space::Sm)
+                              .children(
+                                  lerp::kit::ui::Child(addProfileBtn, 0.0),
+                                  lerp::kit::ui::Child(refBtn, 0.0))
+                              .get();
+
+  auto* svcGroup = makeGroup(root, QStringLiteral("Network Services"), svcHeaderSuffix);
   addLoadingRow(svcGroup, QStringLiteral("Loading network interfaces…"));
+
+  auto* proxyGroup = makeGroup(root, QStringLiteral("Proxy"));
+  const QVariantMap proxyInfo = ctx.backend->globalProxyStatus();
+  const QString proxyMode = proxyInfo.value(QStringLiteral("mode"), QStringLiteral("none"))
+                                .toString().trimmed().toLower();
+  const QString proxySummary = (proxyMode == QLatin1String("auto"))
+      ? QStringLiteral("Automatic")
+      : (proxyMode == QLatin1String("manual") ? QStringLiteral("Manual") : QStringLiteral("Off"));
+  addNavRow(proxyGroup, QStringLiteral("Network Proxy"),
+            QStringLiteral("Configure automatic PAC or manual HTTP, HTTPS, and SOCKS proxies"),
+            proxySummary, IconId::Globe,
+            [nav = ctx.navigate]() { nav(QStringLiteral("network-proxy"), {}); });
 
   auto* fwGroup = makeGroup(root, QStringLiteral("Firewall"));
   auto fwBackend = std::make_shared<QString>(QStringLiteral("none"));
   auto* fwEnableRow = addSwitchRow(
       fwGroup, QStringLiteral("System Firewall"),
       QStringLiteral("Checking firewall status…"), false,
-      [fw, fwBackend](bool on) {
-        if (*fwBackend != QLatin1String("none")) fw->setFirewallEnabled(*fwBackend, on);
+      [safeFw, fwBackend](bool on) {
+        if (safeFw && *fwBackend != QLatin1String("none")) {
+          safeFw->setFirewallEnabled(*fwBackend, on);
+        }
       },
       IconId::ShieldLock);
 
@@ -1539,9 +1574,18 @@ void buildNetworkPage(FlexItem* root, PageContext& ctx) {
   auto* fwLogRow = addSwitchRow(fwOptsGroup, QStringLiteral("Firewall logging"),
                                 QStringLiteral("Record dropped packets to the system journal"), false, {});
 
-  auto applyFwOpts = [fw, fwBackend, fwBlockRow, fwStealthRow, fwLogRow]() {
-    if (*fwBackend != QLatin1String("none")) {
-      fw->setFirewallOptions(*fwBackend, fwBlockRow->isChecked(), fwStealthRow->isChecked(), fwLogRow->isChecked());
+  QPointer<SwitchRow> safeFwEnable(fwEnableRow);
+  QPointer<InlineMessage> safeFwMissing(fwMissingMsg);
+  QPointer<PreferencesGroup> safeFwOpts(fwOptsGroup);
+  QPointer<SwitchRow> safeFwBlock(fwBlockRow);
+  QPointer<SwitchRow> safeFwStealth(fwStealthRow);
+  QPointer<SwitchRow> safeFwLog(fwLogRow);
+
+  auto applyFwOpts = [safeFw, fwBackend, safeFwBlock, safeFwStealth, safeFwLog]() {
+    if (safeFw && *fwBackend != QLatin1String("none") &&
+        safeFwBlock && safeFwStealth && safeFwLog) {
+      safeFw->setFirewallOptions(*fwBackend, safeFwBlock->isChecked(),
+                                 safeFwStealth->isChecked(), safeFwLog->isChecked());
     }
   };
   fwBlockRow->setOnToggled([applyFwOpts](bool) { applyFwOpts(); });
@@ -1551,25 +1595,36 @@ void buildNetworkPage(FlexItem* root, PageContext& ctx) {
   auto* radioGroup = makeGroup(root, QStringLiteral("Airplane Mode"));
   auto* airRow = addSwitchRow(radioGroup, QStringLiteral("Airplane mode"),
                               QStringLiteral("Disable all wireless radios (Wi-Fi and Bluetooth)"), false,
-                              [be = ctx.backend, nm](bool on) {
-                                nm->setWifiEnabled(!on);
-                                be->setBluetoothPowered(!on);
+                              [safeBe, safeNm](bool on) {
+                                if (safeNm) safeNm->setWifiEnabled(!on);
+                                if (safeBe) safeBe->setBluetoothPowered(!on);
                               },
                               IconId::Globe);
+  QPointer<SwitchRow> safeAirRow(airRow);
+  auto wifiOn = std::make_shared<bool>(false);
+  auto syncAirplane = [safeAirRow, safeBe, wifiOn]() {
+    SwitchRow* row = safeAirRow.data();
+    SettingsBackend* b = safeBe.data();
+    if (!row || !b) return;
+    row->setChecked(!*wifiOn && !b->bluetoothState().powered);
+  };
   QObject::connect(nm, &NetworkBridge::wifiStateInfoReady, ctx.pageScope,
-                   [airRow, be = ctx.backend](const lerp::core::WifiStateInfo& st) {
-                     const bool btOn = be->bluetoothState().powered;
-                     airRow->setChecked(!st.enabled && !btOn);
+                   [wifiOn, syncAirplane](const lerp::core::WifiStateInfo& st) {
+                     *wifiOn = st.enabled;
+                     syncAirplane();
                    });
-  QObject::connect(ctx.backend, &SettingsBackend::bluetoothReady, ctx.pageScope, [airRow, be = ctx.backend]() {
-    if (be->bluetoothState().powered) airRow->setChecked(false);
-  });
+  QObject::connect(ctx.backend, &SettingsBackend::bluetoothReady, ctx.pageScope,
+                   [syncAirplane]() { syncAirplane(); });
 
+  QPointer<PreferencesGroup> safeSvcGroup(svcGroup);
   QObject::connect(nm, &NetworkBridge::servicesInfoReady, ctx.pageScope,
-                   [svcGroup, nm](const QVector<lerp::core::NetworkServiceInfo>& svcs) {
-                     svcGroup->clearRows();
+                   [safeSvcGroup, safeNm, suggestedWiredIface](
+                       const QVector<lerp::core::NetworkServiceInfo>& svcs) {
+                     if (!safeSvcGroup) return;
+                     safeSvcGroup->clearRows();
+                     suggestedWiredIface->clear();
                      if (svcs.isEmpty()) {
-                       addEmptyStatusRow(svcGroup, IconId::Globe, QStringLiteral("No wired network services detected"));
+                       addEmptyStatusRow(safeSvcGroup, IconId::Globe, QStringLiteral("No wired network services detected"));
                        return;
                      }
                      for (const lerp::core::NetworkServiceInfo& s : svcs) {
@@ -1580,56 +1635,64 @@ void buildNetworkPage(FlexItem* root, PageContext& ctx) {
                        const QString& ip = s.ip;
                        const bool active = s.active || s.state == QLatin1String("activated");
 
-      auto* right = lerp::kit::ui::HStack()
-                        .align(FlexAlign::Center)
-                        .spacing(Tokens::Space::Sm)
-                        .children(
-                            lerp::kit::ui::Child(
-                                makeStatusPill(active ? QStringLiteral("Connected") : QStringLiteral("Inactive"),
-                                               active ? ColorRole::AccentSubtle : ColorRole::SurfaceHigh,
-                                               active ? ColorRole::Accent : ColorRole::TextMuted),
-                                0.0),
-                            lerp::kit::ui::Child(
-                                makeActionButton(active ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
-                                                 ButtonVariant::Utility,
-                                                 [nm, id = uuid.isEmpty() ? name : uuid, active]() {
-                                                   nm->activateConnection(id, !active);
-                                                 },
-                                                 Tokens::ControlSize::Sm),
-                                0.0))
-                        .get();
-      const QString sub = ip.isEmpty()
-          ? QStringLiteral("%1 · %2").arg(type, active ? QStringLiteral("Connected") : QStringLiteral("Disconnected"))
-          : QStringLiteral("%1 · %2").arg(type, ip);
-      const IconId ic = type.contains(QStringLiteral("wifi"), Qt::CaseInsensitive) ? IconId::Wifi : IconId::Globe;
-      addActionRow(svcGroup, !name.isEmpty() ? name : (!dev.isEmpty() ? dev : QStringLiteral("Interface")),
-                   sub, right, ic);
-    }
-  });
+                       if (suggestedWiredIface->isEmpty() && !dev.isEmpty() &&
+                           !type.contains(QStringLiteral("wifi"), Qt::CaseInsensitive) &&
+                           NetworkBridge::isValidIfname(dev)) {
+                         *suggestedWiredIface = dev;
+                       }
+
+                       auto* right = lerp::kit::ui::HStack()
+                                         .align(FlexAlign::Center)
+                                         .spacing(Tokens::Space::Sm)
+                                         .children(
+                                             lerp::kit::ui::Child(
+                                                 makeStatusPill(active ? QStringLiteral("Connected") : QStringLiteral("Inactive"),
+                                                                active ? ColorRole::AccentSubtle : ColorRole::SurfaceHigh,
+                                                                active ? ColorRole::Accent : ColorRole::TextMuted),
+                                                 0.0),
+                                             lerp::kit::ui::Child(
+                                                 makeActionButton(active ? QStringLiteral("Disconnect") : QStringLiteral("Connect"),
+                                                                  ButtonVariant::Utility,
+                                                                  [safeNm, id = uuid.isEmpty() ? name : uuid, active]() {
+                                                                    if (safeNm) safeNm->activateConnection(id, !active);
+                                                                  },
+                                                                  Tokens::ControlSize::Sm),
+                                                 0.0))
+                                         .get();
+                       const QString sub = ip.isEmpty()
+                           ? QStringLiteral("%1 · %2").arg(type, active ? QStringLiteral("Connected") : QStringLiteral("Disconnected"))
+                           : QStringLiteral("%1 · %2").arg(type, ip);
+                       const IconId ic = type.contains(QStringLiteral("wifi"), Qt::CaseInsensitive) ? IconId::Wifi : IconId::Globe;
+                       addActionRow(safeSvcGroup, !name.isEmpty() ? name : (!dev.isEmpty() ? dev : QStringLiteral("Interface")),
+                                    sub, right, ic);
+                     }
+                   });
 
   QObject::connect(fw, &FirewallBridge::firewallReady, ctx.pageScope,
-                   [fwBackend, fwEnableRow, fwMissingMsg, fwOptsGroup,
-                    fwBlockRow, fwStealthRow, fwLogRow](const QVariantMap& info) {
+                   [fwBackend, safeFwEnable, safeFwMissing, safeFwOpts,
+                    safeFwBlock, safeFwStealth, safeFwLog](const QVariantMap& info) {
+                     if (!safeFwEnable || !safeFwMissing || !safeFwOpts ||
+                         !safeFwBlock || !safeFwStealth || !safeFwLog) {
+                       return;
+                     }
                      const QString be = info.value(QStringLiteral("backend"), QStringLiteral("none")).toString();
                      *fwBackend = be;
                      const bool hasBe = !be.isEmpty() && be != QLatin1String("none");
                      const bool active = hasBe && info.value(QStringLiteral("active")).toBool();
-                     fwEnableRow->setEnabled(hasBe);
-                     fwEnableRow->toggleSwitch()->setEnabled(hasBe);
-                     fwEnableRow->setChecked(active);
-                     fwEnableRow->setSubtitle(hasBe
-                                                  ? QStringLiteral("Managed via %1 · %2")
-                                                        .arg(be.toUpper(), active ? QStringLiteral("Active") : QStringLiteral("Inactive"))
-                                                  : QStringLiteral("No supported firewall backend installed"));
-                     fwMissingMsg->setRevealed(!hasBe);
-                     fwOptsGroup->setVisibleInLayout(hasBe);
+                     safeFwEnable->setEnabled(hasBe);
+                     safeFwEnable->setChecked(active);
+                     safeFwEnable->setSubtitle(hasBe
+                                                   ? QStringLiteral("Managed via %1 · %2")
+                                                         .arg(be.toUpper(), active ? QStringLiteral("Active") : QStringLiteral("Inactive"))
+                                                   : QStringLiteral("No supported firewall backend installed"));
+                     safeFwMissing->setRevealed(!hasBe);
+                     safeFwOpts->setVisibleInLayout(hasBe);
 
-                     fwBlockRow->setChecked(info.value(QStringLiteral("blockAll")).toBool());
-                     fwStealthRow->setChecked(info.value(QStringLiteral("stealth")).toBool());
-                     fwLogRow->setChecked(info.value(QStringLiteral("logging")).toBool());
-                     for (auto* r : {fwBlockRow, fwStealthRow, fwLogRow}) {
-                       r->setEnabled(active);
-                       r->toggleSwitch()->setEnabled(active);
+                     safeFwBlock->setChecked(info.value(QStringLiteral("blockAll")).toBool());
+                     safeFwStealth->setChecked(info.value(QStringLiteral("stealth")).toBool());
+                     safeFwLog->setChecked(info.value(QStringLiteral("logging")).toBool());
+                     for (SwitchRow* r : {safeFwBlock.data(), safeFwStealth.data(), safeFwLog.data()}) {
+                       if (r) r->setEnabled(active);
                      }
                    });
 
@@ -1637,6 +1700,256 @@ void buildNetworkPage(FlexItem* root, PageContext& ctx) {
   nm->refreshWifiState();
   ctx.backend->refreshBluetooth();
   fw->refreshFirewall();
+}
+
+// Network Proxy Sub-Page
+void buildNetworkProxyPage(FlexItem* root, PageContext& ctx) {
+  auto* be = ctx.backend;
+  QPointer<SettingsBackend> safeBe(be);
+  QPointer<Window> safeWin(ctx.win);
+  QPointer<QObject> scope(ctx.pageScope);
+
+  const QVariantMap st = be->globalProxyStatus();
+  const bool gioAvailable = st.value(QStringLiteral("available"), true).toBool();
+  const bool initialEnabled = st.value(QStringLiteral("enabled")).toBool();
+  const QString initialMode = st.value(QStringLiteral("mode"), QStringLiteral("none"))
+                                  .toString().trimmed().toLower();
+  const int initialModeIdx = (initialMode == QLatin1String("manual")) ? 1 : 0;
+
+  if (!gioAvailable) {
+    root->addChild(lerp::kit::ui::InlineMessage(
+                       QStringLiteral("GSettings (GIO) is unavailable on this system; global proxy changes cannot be persisted."))
+                       .tone(MessageTone::Warning)
+                       .title(QStringLiteral("Proxy Backend Unavailable"))
+                       .get(),
+                   0.0);
+  }
+
+  auto* topGroup = makeGroup(root);
+  auto* enableRow = addSwitchRow(
+      topGroup, QStringLiteral("Network Proxy"), QStringLiteral("Off"),
+      initialEnabled, {}, IconId::Globe);
+  auto* modeRow = addComboRow(
+      topGroup, QStringLiteral("Configuration"),
+      QStringLiteral("Select automatic PAC or manual proxy servers"),
+      {QStringLiteral("Automatic"), QStringLiteral("Manual")},
+      initialModeIdx, {});
+
+  auto* autoSection = lerp::kit::ui::VStack().spacing(Tokens::Space::Sm).get();
+  auto* autoGroup = makeGroup(autoSection, QStringLiteral("Automatic"));
+  EntryRow* pacUrlRow = nullptr;
+  autoGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("Configuration URL"))
+                        .placeholder(QStringLiteral("https://proxy.example.com/proxy.pac"))
+                        .text(st.value(QStringLiteral("pacUrl")).toString())
+                        .ref(pacUrlRow)
+                        .get());
+  autoSection->addChild(
+      lerp::kit::ui::Text(
+          QStringLiteral("Applications that support Proxy Auto-Configuration will fetch routing rules from this PAC URL."))
+          .fontSize(Tokens::Type::Caption)
+          .color(ColorRole::TextMuted)
+          .wrap(true)
+          .get(),
+      0.0);
+  root->addChild(autoSection, 0.0);
+
+  auto* manualGroup = makeGroup(root, QStringLiteral("Manual"));
+  EntryRow* httpHostRow = nullptr;
+  EntryRow* httpPortRow = nullptr;
+  EntryRow* httpsHostRow = nullptr;
+  EntryRow* httpsPortRow = nullptr;
+  EntryRow* socksHostRow = nullptr;
+  EntryRow* socksPortRow = nullptr;
+
+  auto initialPortText = [&st](const QString& key, int fallback) {
+    const int port = std::clamp(st.value(key, fallback).toInt(), 0, 65535);
+    return port > 0 ? QString::number(port) : QString();
+  };
+
+  manualGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("HTTP Proxy"))
+                          .placeholder(QStringLiteral("proxy.example.com"))
+                          .text(st.value(QStringLiteral("httpHost")).toString())
+                          .ref(httpHostRow)
+                          .get());
+  manualGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("HTTP Port"))
+                          .placeholder(QStringLiteral("8080"))
+                          .text(initialPortText(QStringLiteral("httpPort"), 8080))
+                          .ref(httpPortRow)
+                          .get());
+  manualGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("HTTPS Proxy"))
+                          .placeholder(QStringLiteral("proxy.example.com"))
+                          .text(st.value(QStringLiteral("httpsHost")).toString())
+                          .ref(httpsHostRow)
+                          .get());
+  manualGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("HTTPS Port"))
+                          .placeholder(QStringLiteral("8080"))
+                          .text(initialPortText(QStringLiteral("httpsPort"), 0))
+                          .ref(httpsPortRow)
+                          .get());
+  manualGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("SOCKS Host"))
+                          .placeholder(QStringLiteral("socks.example.com"))
+                          .text(st.value(QStringLiteral("socksHost")).toString())
+                          .ref(socksHostRow)
+                          .get());
+  manualGroup->addRow(lerp::kit::ui::EntryRow(QStringLiteral("SOCKS Port"))
+                          .placeholder(QStringLiteral("1080"))
+                          .text(initialPortText(QStringLiteral("socksPort"), 0))
+                          .ref(socksPortRow)
+                          .get());
+
+  auto applyAction = makeSpinnerAction(QStringLiteral("Apply Proxy Settings"), {}, ButtonVariant::Primary);
+  applyAction.button->setControlHeight(Tokens::ControlSize::Md);
+  applyAction.button->setEnabled(gioAvailable);
+  root->addChild(lerp::kit::ui::HStack()
+                     .justify(FlexJustify::End)
+                     .children(lerp::kit::ui::Child(applyAction.container, 0.0))
+                     .get(),
+                 0.0);
+
+  QPointer<FlexItem> safeRoot(root);
+  QPointer<SwitchRow> safeEnable(enableRow);
+  QPointer<ComboRow> safeMode(modeRow);
+  QPointer<FlexItem> safeAutoSection(autoSection);
+  QPointer<PreferencesGroup> safeManualGroup(manualGroup);
+  QPointer<EntryRow> safePac(pacUrlRow);
+  QPointer<EntryRow> safeHttpHost(httpHostRow);
+  QPointer<EntryRow> safeHttpPort(httpPortRow);
+  QPointer<EntryRow> safeHttpsHost(httpsHostRow);
+  QPointer<EntryRow> safeHttpsPort(httpsPortRow);
+  QPointer<EntryRow> safeSocksHost(socksHostRow);
+  QPointer<EntryRow> safeSocksPort(socksPortRow);
+
+  auto syncProxyUi = [gioAvailable, safeRoot, safeEnable, safeMode, safeAutoSection,
+                      safeManualGroup, safePac, safeHttpHost, safeHttpPort,
+                      safeHttpsHost, safeHttpsPort, safeSocksHost, safeSocksPort]() {
+    const bool on = safeEnable && safeEnable->isChecked();
+    const bool isManual = safeMode && safeMode->selectedIndex() == 1;
+
+    if (safeEnable) safeEnable->setEnabled(gioAvailable);
+    if (safeMode) safeMode->setEnabled(gioAvailable && on);
+
+    if (safeEnable) {
+      safeEnable->setSubtitle(
+          !on ? QStringLiteral("Off")
+              : (isManual ? QStringLiteral("Manual proxy configuration")
+                          : QStringLiteral("Automatic proxy configuration")));
+    }
+
+    if (safeAutoSection) safeAutoSection->setVisibleInLayout(on && !isManual);
+    setEntryRowEnabled(safePac, gioAvailable && on && !isManual);
+    if (!on || isManual) {
+      if (safePac) safePac->setErrorText({});
+    }
+
+    if (safeManualGroup) safeManualGroup->setVisibleInLayout(on && isManual);
+    const bool manualEditable = gioAvailable && on && isManual;
+    setEntryRowEnabled(safeHttpHost, manualEditable);
+    setEntryRowEnabled(safeHttpPort, manualEditable);
+    setEntryRowEnabled(safeHttpsHost, manualEditable);
+    setEntryRowEnabled(safeHttpsPort, manualEditable);
+    setEntryRowEnabled(safeSocksHost, manualEditable);
+    setEntryRowEnabled(safeSocksPort, manualEditable);
+    if (!manualEditable) {
+      if (safeHttpPort) safeHttpPort->setErrorText({});
+      if (safeHttpsPort) safeHttpsPort->setErrorText({});
+      if (safeSocksPort) safeSocksPort->setErrorText({});
+    }
+
+    relayoutAncestors(safeRoot);
+  };
+
+  enableRow->setOnToggled([syncProxyUi](bool) { syncProxyUi(); });
+  modeRow->setOnChanged([syncProxyUi](int) { syncProxyUi(); });
+  auto attachClearError = [](EntryRow* row) {
+    if (!row) return;
+    QPointer<EntryRow> safeRow(row);
+    row->setOnTextChanged([safeRow](const QString&) {
+      if (!safeRow) return;
+      safeRow->setErrorText({});
+      relayoutAncestors(safeRow);
+    });
+  };
+  attachClearError(pacUrlRow);
+  attachClearError(httpPortRow);
+  attachClearError(httpsPortRow);
+  attachClearError(socksPortRow);
+  syncProxyUi();
+
+  auto busy = std::make_shared<bool>(false);
+  applyAction.button->setOnClick(
+      [safeBe, safeWin, scope, busy, applyAction, safeEnable, safeMode, safePac,
+       safeHttpHost, safeHttpPort, safeHttpsHost, safeHttpsPort, safeSocksHost, safeSocksPort,
+       showToast = ctx.showToast]() {
+        if (*busy || !safeBe || !safeEnable || !safeMode || !safePac ||
+            !safeHttpHost || !safeHttpPort || !safeHttpsHost || !safeHttpsPort ||
+            !safeSocksHost || !safeSocksPort) {
+          return;
+        }
+        safePac->setErrorText({});
+        safeHttpPort->setErrorText({});
+        safeHttpsPort->setErrorText({});
+        safeSocksPort->setErrorText({});
+
+        const bool on = safeEnable->isChecked();
+        const QString mode = (safeMode->selectedIndex() == 1)
+            ? QStringLiteral("manual")
+            : QStringLiteral("auto");
+        const QString pacUrl = safePac->text().trimmed();
+        if (on && mode == QLatin1String("auto") && !pacUrl.isEmpty() &&
+            !NetworkBridge::isValidPacUrl(pacUrl)) {
+          safePac->setErrorText(QStringLiteral("Enter a valid http:// or https:// PAC URL."));
+          relayoutAncestors(safePac);
+          return;
+        }
+
+        const bool enforceManual = on && mode == QLatin1String("manual");
+        auto parsePort = [enforceManual](EntryRow* row, int& outPort) -> bool {
+          outPort = 0;
+          if (!row) return true;
+          const QString raw = row->text().trimmed();
+          if (raw.isEmpty()) return true;
+          bool ok = false;
+          const int parsed = raw.toInt(&ok, 10);
+          if (!ok || parsed < 0 || parsed > 65535) {
+            if (enforceManual) {
+              row->setErrorText(QStringLiteral("Enter a valid port number (0–65535)."));
+              relayoutAncestors(row);
+              return false;
+            }
+            return true;
+          }
+          outPort = parsed;
+          return true;
+        };
+
+        int httpPort = 0;
+        int httpsPort = 0;
+        int socksPort = 0;
+        if (!parsePort(safeHttpPort, httpPort) ||
+            !parsePort(safeHttpsPort, httpsPort) ||
+            !parsePort(safeSocksPort, socksPort)) {
+          return;
+        }
+
+        const QString httpHost = safeHttpHost->text().trimmed();
+        const QString httpsHost = safeHttpsHost->text().trimmed();
+        const QString socksHost = safeSocksHost->text().trimmed();
+
+        *busy = true;
+        applyAction.setBusy(true, QStringLiteral("Applying…"), QStringLiteral("Apply Proxy Settings"));
+        safeBe->applyGlobalProxyAsync(
+            on, mode, pacUrl, httpHost, httpPort, httpsHost, httpsPort, socksHost, socksPort,
+            [scope, safeWin, busy, applyAction, showToast](bool ok, const QString& err) {
+              *busy = false;
+              if (scope) {
+                applyAction.setBusy(false, QStringLiteral("Applying…"), QStringLiteral("Apply Proxy Settings"));
+              }
+              if (safeWin && showToast) {
+                showToast(ok ? QStringLiteral("Proxy settings applied")
+                             : (err.isEmpty() ? QStringLiteral("Failed to apply proxy settings") : err));
+              }
+            });
+      });
 }
 
 // VPN Page
