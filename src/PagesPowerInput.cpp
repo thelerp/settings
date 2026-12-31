@@ -206,13 +206,27 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
   // Charge threshold group (hidden unless hardware reports support)
   auto* threshGroup = makeGroup(root, QStringLiteral("Battery Health"));
   threshGroup->setVisibleInLayout(false);
+  auto upowerEndThresh = std::make_shared<int>(80);
+  auto syncingThresh = std::make_shared<bool>(false);
+  auto* threshSwitch = addSwitchRow(
+      threshGroup, QStringLiteral("Preserve battery health"),
+      QStringLiteral("Limit maximum charge to extend battery lifespan"), false,
+      [safePwr, upowerEndThresh, syncingThresh](bool on) {
+        if (*syncingThresh || !safePwr) return;
+        safePwr->setChargeThreshold(on ? *upowerEndThresh : 100);
+      },
+      IconId::Battery);
+  threshSwitch->setVisibleInLayout(false);
+
   auto* threshSlider = addNativeSliderRow(
       threshGroup, QStringLiteral("Charge limit"),
       QStringLiteral("Cap maximum battery charge to extend long-term battery health"),
       50, 100, 5, 80, QStringLiteral("%"), 0,
-      [safePwr](double v) {
-        if (safePwr) safePwr->setChargeThreshold(static_cast<int>(std::lround(v)));
+      [safePwr, syncingThresh](double v) {
+        if (*syncingThresh || !safePwr) return;
+        safePwr->setChargeThreshold(static_cast<int>(std::lround(v)));
       });
+  threshSlider->setVisibleInLayout(false);
 
   auto* gameGroup = makeGroup(root, QStringLiteral("Game Mode"));
   gameGroup->addRow(
@@ -234,12 +248,14 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
   QPointer<ProgressBar> safeBatBar(batBar);
   QPointer<PreferencesGroup> safeBatDisplayGroup(batDisplayGroup);
   QPointer<PreferencesGroup> safeThreshGroup(threshGroup);
+  QPointer<SwitchRow> safeThreshSwitch(threshSwitch);
   QPointer<SliderRow> safeThreshSlider(threshSlider);
   QPointer<ComboRow> safeProfRow(profRow);
 
   QObject::connect(pwr, &PowerBridge::batteryStateReady, ctx.pageScope,
                    [safeBatCard, safeAcCard, safeBatStateLbl, safeBatPctLbl, safeBatBar,
-                    safeBatDisplayGroup, safeThreshGroup, safeThreshSlider](const lerp::core::BatteryInfo& info) {
+                    safeBatDisplayGroup, safeThreshGroup, safeThreshSwitch, safeThreshSlider,
+                    upowerEndThresh, syncingThresh](const lerp::core::BatteryInfo& info) {
                      if (!safeBatCard || !safeAcCard || !safeBatDisplayGroup || !safeThreshGroup) return;
                      const bool present = info.present;
                      safeBatCard->setVisibleInLayout(present);
@@ -247,8 +263,9 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
                      safeBatDisplayGroup->setVisibleInLayout(present);
 
                      const int limVal = info.limit >= 0 ? info.limit : info.chargeEndThreshold;
-                     const bool threshSup = present && (info.chargeThresholdSupported ||
-                                                        (limVal >= 0 && !info.limitPath.isEmpty()));
+                     const bool upowerThresh = present && info.chargeThresholdSupported;
+                     const bool customSysfsThresh = present && !upowerThresh && limVal >= 0 && !info.limitPath.isEmpty();
+                     const bool threshSup = upowerThresh || customSysfsThresh;
                      safeThreshGroup->setVisibleInLayout(threshSup);
                      if (!present) return;
 
@@ -261,9 +278,26 @@ void buildBatteryPage(FlexItem* root, PageContext& ctx) {
                        safeBatBar->setFraction(std::clamp(pct / 100.0, 0.0, 1.0));
                        safeBatBar->setColorRole(pct <= 20 ? ColorRole::Danger : ColorRole::Accent);
                      }
-                     if (threshSup && safeThreshSlider) {
-                       safeThreshSlider->setValue(std::clamp(limVal > 0 ? limVal : 80, 50, 100));
+                     *syncingThresh = true;
+                     if (safeThreshSwitch) {
+                       safeThreshSwitch->setVisibleInLayout(upowerThresh);
+                       if (upowerThresh) {
+                         const int endPct = (info.chargeEndThreshold >= 50 && info.chargeEndThreshold < 100)
+                                                ? info.chargeEndThreshold
+                                                : 80;
+                         *upowerEndThresh = endPct;
+                         safeThreshSwitch->setSubtitle(
+                             QStringLiteral("Limit maximum charge to %1% to extend battery lifespan").arg(endPct));
+                         safeThreshSwitch->setChecked(info.chargeThresholdEnabled);
+                       }
                      }
+                     if (safeThreshSlider) {
+                       safeThreshSlider->setVisibleInLayout(customSysfsThresh);
+                       if (customSysfsThresh) {
+                         safeThreshSlider->setValue(std::clamp(limVal > 0 ? limVal : 80, 50, 100));
+                       }
+                     }
+                     *syncingThresh = false;
                    });
 
   QObject::connect(pwr, &PowerBridge::powerProfileInfoReady, ctx.pageScope,

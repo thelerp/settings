@@ -2169,9 +2169,11 @@ void buildDateTimePage(FlexItem* root, PageContext& ctx) {
 void buildRegionPage(FlexItem* root, PageContext& ctx) {
   auto* be = ctx.backend;
   auto* sd = be->systemd();
+  auto* acc = be->accounts();
   auto& sys = be->settings().system();
 
   QPointer<SystemdBridge> safeSd(sd);
+  QPointer<AccountsBridge> safeAcc(acc);
 
   auto* langGroup = makeGroup(root, QStringLiteral("Language"));
   const std::vector<QString> langLabels = {
@@ -2206,8 +2208,8 @@ void buildRegionPage(FlexItem* root, PageContext& ctx) {
     }
   });
 
-  auto* localeGroup = makeGroup(root, QStringLiteral("System Locale"));
-  auto* curLocaleVal = addValueRow(localeGroup, QStringLiteral("Active Locale (LANG)"),
+  auto* localeGroup = makeGroup(root, QStringLiteral("Formats & Locale"));
+  auto* curLocaleVal = addValueRow(localeGroup, QStringLiteral("Active Locale"),
                                    QStringLiteral("Reading…"),
                                    QStringLiteral("Controls dates, numbers, sorting, and currency formats"),
                                    IconId::Globe);
@@ -2224,23 +2226,83 @@ void buildRegionPage(FlexItem* root, PageContext& ctx) {
       QStringLiteral("zh_CN.UTF-8"),
   });
   auto syncingLocale = std::make_shared<bool>(false);
+  auto selfUidState = std::make_shared<qint64>(-1);
+  auto accountsAvailState = std::make_shared<bool>(false);
+  auto selectedLocale = std::make_shared<QString>(localeOptions->front());
 
-  auto* localeCombo = addComboRow(localeGroup, QStringLiteral("System Locale"),
-                                  QStringLiteral("Changes apply to new sessions after signing out"),
+  auto* localeCombo = addComboRow(localeGroup, QStringLiteral("Account Locale"),
+                                  QStringLiteral("Applies to your account on next sign-in without admin privileges"),
                                   *localeOptions, 0,
-                                  [safeSd, localeOptions, syncingLocale](int idx) {
-                                    if (*syncingLocale || !safeSd) return;
-                                    if (idx >= 0 && idx < static_cast<int>(localeOptions->size())) {
-                                      safeSd->setLocale((*localeOptions)[static_cast<std::size_t>(idx)]);
+                                  [safeAcc, safeSd, localeOptions, syncingLocale, selfUidState,
+                                   accountsAvailState, selectedLocale](int idx) {
+                                    if (*syncingLocale) return;
+                                    if (idx < 0 || idx >= static_cast<int>(localeOptions->size())) return;
+                                    const QString picked = (*localeOptions)[static_cast<std::size_t>(idx)];
+                                    *selectedLocale = picked;
+                                    if (*accountsAvailState && *selfUidState >= 1000 && safeAcc) {
+                                      safeAcc->setLanguage(*selfUidState, picked);
+                                    } else if (safeSd) {
+                                      safeSd->setLocale(picked);
                                     }
                                   },
                                   IconId::Globe);
 
+  auto* applySysBtn = makeActionButton(
+      QStringLiteral("Apply"), ButtonVariant::Utility,
+      [safeSd, selectedLocale]() {
+        if (safeSd && !selectedLocale->isEmpty()) safeSd->setLocale(*selectedLocale);
+      },
+      Tokens::ControlSize::Sm);
+  addActionRow(localeGroup, QStringLiteral("Apply to Login Screen"),
+               QStringLiteral("Update system-wide locale for all users and the sign-in screen"),
+               applySysBtn, IconId::ShieldLock);
+
   QPointer<Label> safeCurLocaleVal(curLocaleVal);
   QPointer<ComboRow> safeLocaleCombo(localeCombo);
 
+  auto syncLocaleCombo = [safeLocaleCombo, localeOptions, syncingLocale, selectedLocale](const QString& lang) {
+    if (!safeLocaleCombo || lang.isEmpty()) return;
+    *selectedLocale = lang;
+    int idx = -1;
+    for (int i = 0; i < static_cast<int>(localeOptions->size()); ++i) {
+      if ((*localeOptions)[static_cast<std::size_t>(i)] == lang) {
+        idx = i;
+        break;
+      }
+    }
+    *syncingLocale = true;
+    if (idx < 0) {
+      localeOptions->insert(localeOptions->begin(), lang);
+      safeLocaleCombo->setOptions(*localeOptions);
+      idx = 0;
+    }
+    safeLocaleCombo->setSelectedIndex(idx);
+    *syncingLocale = false;
+  };
+
+  auto userLocaleState = std::make_shared<QString>();
+
+  QObject::connect(acc, &AccountsBridge::usersReady, ctx.pageScope,
+                   [safeCurLocaleVal, selfUidState, accountsAvailState, userLocaleState, syncLocaleCombo](
+                       const QVariantMap& info) {
+                     *accountsAvailState = info.value(QStringLiteral("accountsServiceAvailable")).toBool();
+                     *selfUidState = info.value(QStringLiteral("selfUid"), -1).toLongLong();
+                     for (const QVariant& v : info.value(QStringLiteral("users")).toList()) {
+                       const QVariantMap u = v.toMap();
+                       if (!u.value(QStringLiteral("isSelf")).toBool()) continue;
+                       const QString userLang = u.value(QStringLiteral("language")).toString().trimmed();
+                       *userLocaleState = userLang;
+                       if (!userLang.isEmpty()) {
+                         if (safeCurLocaleVal) safeCurLocaleVal->setText(userLang);
+                         syncLocaleCombo(userLang);
+                       }
+                       break;
+                     }
+                   });
+
   QObject::connect(sd, &SystemdBridge::localeReady, ctx.pageScope,
-                   [safeCurLocaleVal, safeLocaleCombo, localeOptions, syncingLocale](const QVariantMap& info) {
+                   [safeCurLocaleVal, userLocaleState, syncLocaleCombo](const QVariantMap& info) {
+                     if (!userLocaleState->isEmpty()) return;
                      const QString lang = info.value(QStringLiteral("lang")).toString().trimmed();
                      const QString src = info.value(QStringLiteral("source")).toString().trimmed();
                      if (safeCurLocaleVal) {
@@ -2248,28 +2310,22 @@ void buildRegionPage(FlexItem* root, PageContext& ctx) {
                        safeCurLocaleVal->setText(src.isEmpty() ? display
                                                                : QStringLiteral("%1 (%2)").arg(display, src));
                      }
-                     if (!safeLocaleCombo || lang.isEmpty()) return;
-
-                     int idx = -1;
-                     for (int i = 0; i < static_cast<int>(localeOptions->size()); ++i) {
-                       if ((*localeOptions)[static_cast<std::size_t>(i)] == lang) {
-                         idx = i;
-                         break;
-                       }
-                     }
-                     *syncingLocale = true;
-                     if (idx < 0) {
-                       localeOptions->insert(localeOptions->begin(), lang);
-                       safeLocaleCombo->setOptions(*localeOptions);
-                       idx = 0;
-                     }
-                     safeLocaleCombo->setSelectedIndex(idx);
-                     *syncingLocale = false;
+                     syncLocaleCombo(lang);
                    });
 
   QObject::connect(sd, &SystemdBridge::localeChanged, ctx.pageScope, [safeSd]() {
     if (safeSd) safeSd->refreshLocale();
   });
+
+  QObject::connect(acc, &AccountsBridge::operationFinished, ctx.pageScope,
+                   [safeAcc, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
+                     if (op != QLatin1String("setLanguage")) return;
+                     if (ok && safeAcc) safeAcc->refreshUsers();
+                     if (toast) {
+                       toast(ok ? QStringLiteral("Account locale updated")
+                                : (err.isEmpty() ? QStringLiteral("Could not update account locale") : err));
+                     }
+                   });
 
   QObject::connect(sd, &SystemdBridge::operationFinished, ctx.pageScope,
                    [safeSd, toast = ctx.showToast](const QString& op, bool ok, const QString& err) {
@@ -2281,6 +2337,7 @@ void buildRegionPage(FlexItem* root, PageContext& ctx) {
                      }
                    });
 
+  acc->refreshUsers();
   sd->refreshLocale();
 }
 
