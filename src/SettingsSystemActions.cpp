@@ -2,10 +2,12 @@
 #include "lerp/kit/LerpKit.hpp"
 
 #include <lerp/core/A11yBridge.h>
+#include <lerp/core/AccountsBridge.h>
 #include <lerp/core/AudioBridge.h>
 #include <lerp/core/GSettingsBridge.h>
 #include <lerp/core/NetworkBridge.h>
 #include <lerp/core/PrintersBridge.h>
+#include <lerp/core/SecurityBridge.h>
 
 #include <QClipboard>
 #include <QDBusArgument>
@@ -40,6 +42,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -86,6 +89,32 @@ bool isSafeIdentifier(const QString& s) {
     }
   }
   return true;
+}
+
+QString findSystemExecutable(const QString& name) {
+  QString path = QStandardPaths::findExecutable(name);
+  if (!path.isEmpty()) return path;
+  static const QStringList kSbinDirs = {
+      QStringLiteral("/usr/sbin"),
+      QStringLiteral("/sbin"),
+      QStringLiteral("/usr/local/sbin"),
+  };
+  return QStandardPaths::findExecutable(name, kSbinDirs);
+}
+
+void appendUserScopeArgs(QStringList& args, bool canModifySystem, const QString& userPerm,
+                         bool prependSeparator = false) {
+  if (!canModifySystem && !userPerm.isEmpty()) {
+    if (prependSeparator) args << QStringLiteral("--");
+    args << QStringLiteral("connection.permissions") << userPerm;
+  }
+}
+
+void clearConnection(QMetaObject::Connection& conn) {
+  if (conn) {
+    QObject::disconnect(conn);
+    conn = {};
+  }
 }
 
 struct ProcessResult {
@@ -1998,8 +2027,11 @@ void SettingsBackend::connectHiddenWifiAsync(const QString& ssid, const QString&
     return;
   }
 
+  const bool canModifySystem = network()->canModifySystemConnections();
+  const QString userPerm = NetworkBridge::currentUserPermission();
+
   runAsync(
-      [cleanSsid, pw = password]() mutable -> std::pair<bool, QString> {
+      [cleanSsid, pw = password, canModifySystem, userPerm]() mutable -> std::pair<bool, QString> {
         ScopedStringScrubber pwGuard{pw};
 
         QStringList addArgs = {QStringLiteral("-g"), QStringLiteral("uuid"), QStringLiteral("--"),
@@ -2008,6 +2040,7 @@ void SettingsBackend::connectHiddenWifiAsync(const QString& ssid, const QString&
                                QStringLiteral("con-name"), cleanSsid,
                                QStringLiteral("ssid"), cleanSsid,
                                QStringLiteral("--"), QStringLiteral("wifi.hidden"), QStringLiteral("yes")};
+        appendUserScopeArgs(addArgs, canModifySystem, userPerm);
         if (!pw.isEmpty()) {
           addArgs << QStringLiteral("wifi-sec.key-mgmt") << QStringLiteral("wpa-psk");
         }
@@ -2082,12 +2115,25 @@ void SettingsBackend::importVpnFileAsync(const QString& type, const QString& fil
 
   const QStringList args = {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("import"),
                             QStringLiteral("type"), cleanType, QStringLiteral("file"), canonPath};
+  const QString userPerm = NetworkBridge::currentUserPermission();
 
   runAsync(
-      [args]() -> std::pair<bool, QString> {
-        const ProcessResult res = runProcessSync(QStringLiteral("nmcli"), args, 15000);
-        const bool ok = res.ok();
-        return {ok, ok ? QString() : res.errorSummary(QStringLiteral("Could not import VPN profile"))};
+      [args, userPerm]() -> std::pair<bool, QString> {
+        const ProcessResult res = runProcessSync(QStringLiteral("nmcli"), args, 60000);
+        if (!res.ok()) {
+          return {false, res.errorSummary(QStringLiteral("Could not import VPN profile"))};
+        }
+        const QString uuid = extractUuid(res.stdoutText);
+        if (!uuid.isEmpty()) {
+          QStringList modArgs = {QStringLiteral("--"), QStringLiteral("connection"), QStringLiteral("modify"),
+                                 QStringLiteral("uuid"), uuid, QStringLiteral("connection.autoconnect"),
+                                 QStringLiteral("no")};
+          if (!userPerm.isEmpty()) {
+            modArgs << QStringLiteral("connection.permissions") << userPerm;
+          }
+          runProcessSync(QStringLiteral("nmcli"), modArgs, 15000);
+        }
+        return {true, QString()};
       },
       [cb = std::move(cb)](SettingsBackend* self, const std::pair<bool, QString>& res) {
         if (res.first) {
@@ -2209,8 +2255,11 @@ void SettingsBackend::addWiredProfileAsync(const QString& name, const QString& i
     }
   }
 
+  const bool canModifySystem = network()->canModifySystemConnections();
+  const QString userPerm = NetworkBridge::currentUserPermission();
+
   runAsync(
-      [cleanName, cleanIf, modArgs]() -> std::pair<bool, QString> {
+      [cleanName, cleanIf, modArgs, canModifySystem, userPerm]() -> std::pair<bool, QString> {
         QStringList addArgs = {QStringLiteral("-g"), QStringLiteral("uuid"), QStringLiteral("--"),
                                QStringLiteral("connection"), QStringLiteral("add"),
                                QStringLiteral("type"), QStringLiteral("ethernet"),
@@ -2218,6 +2267,7 @@ void SettingsBackend::addWiredProfileAsync(const QString& name, const QString& i
         if (!cleanIf.isEmpty()) {
           addArgs << QStringLiteral("ifname") << cleanIf;
         }
+        appendUserScopeArgs(addArgs, canModifySystem, userPerm, true);
         const ProcessResult addRes = runProcessSync(QStringLiteral("nmcli"), addArgs, 15000);
         if (!addRes.ok()) {
           return {false, addRes.errorSummary(QStringLiteral("Could not create wired profile"))};
@@ -2416,24 +2466,44 @@ void SettingsBackend::changePasswordAsync(const QString& currentPw, const QStrin
     return;
   }
 
-  const QString envUser = qEnvironmentVariable("USER").trimmed();
-  const bool useSelfPasswd = !currentPw.isEmpty() && !envUser.isEmpty() && user == envUser;
-
-  runAsync(
-      [user, curPw = currentPw, nextPw = newPw, useSelfPasswd]() mutable -> std::pair<bool, QString> {
-        ScopedStringScrubber curGuard{curPw};
-        ScopedStringScrubber nextGuard{nextPw};
-
-        if (useSelfPasswd) {
+  // Own password change with current password uses PTY passwd (passwordless, updates keyring/audit).
+  if (!currentPw.isEmpty()) {
+    runAsync(
+        [curPw = currentPw, nextPw = newPw]() mutable -> std::pair<bool, QString> {
+          ScopedStringScrubber curGuard{curPw};
+          ScopedStringScrubber nextGuard{nextPw};
           QString err;
           const bool ok = runPasswdViaPty(curPw, nextPw, err);
           return {ok, ok ? QString() : err};
-        }
+        },
+        [cb = std::move(cb)](SettingsBackend*, const std::pair<bool, QString>& res) {
+          if (cb) cb(res.first, res.second);
+        });
+    return;
+  }
 
+  // Admin password change: prefer AccountsService D-Bus SetPassword (matches GNOME), falling back
+  // to pkexec chpasswd (checking /usr/sbin and /sbin) if AccountsService is unavailable.
+  auto* acc = accounts();
+  if (acc && acc->usersInfo().value(QStringLiteral("accountsServiceAvailable")).toBool()) {
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    *conn = connect(acc, &AccountsBridge::operationFinished, this,
+                    [conn, cb = std::move(cb)](const QString& op, bool ok, const QString& err) mutable {
+                      if (op != QLatin1String("setPassword")) return;
+                      QObject::disconnect(*conn);
+                      if (cb) cb(ok, err);
+                    });
+    acc->setPassword(static_cast<qint64>(::getuid()), newPw);
+    return;
+  }
+
+  runAsync(
+      [user, nextPw = newPw]() mutable -> std::pair<bool, QString> {
+        ScopedStringScrubber nextGuard{nextPw};
         const QString pkexecExe = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-        const QString chpasswdExe = QStandardPaths::findExecutable(QStringLiteral("chpasswd"));
+        const QString chpasswdExe = findSystemExecutable(QStringLiteral("chpasswd"));
         if (pkexecExe.isEmpty() || chpasswdExe.isEmpty()) {
-          return {false, QStringLiteral("Password change requires pkexec and chpasswd")};
+          return {false, QStringLiteral("Password change requires AccountsService or pkexec + chpasswd")};
         }
 
         QByteArray stdinPayload = (user + QLatin1Char(':') + nextPw + QLatin1Char('\n')).toUtf8();
@@ -2448,18 +2518,9 @@ void SettingsBackend::changePasswordAsync(const QString& currentPw, const QStrin
 }
 
 void SettingsBackend::cancelFingerprintEnroll() {
-  QProcess* proc = m_fprintProc.data();
-  m_fprintProc = nullptr;
-  if (!proc) return;
-  proc->disconnect();
-  if (proc->state() != QProcess::NotRunning) {
-    proc->terminate();
-    if (!proc->waitForFinished(300)) {
-      proc->kill();
-      proc->waitForFinished(200);
-    }
-  }
-  proc->deleteLater();
+  clearConnection(m_fprintProgConn);
+  clearConnection(m_fprintDoneConn);
+  if (m_security) m_security->cancelFingerprintEnroll();
 }
 
 void SettingsBackend::enrollFingerprintAsync(const QString& user, const QString& finger,
@@ -2472,70 +2533,30 @@ void SettingsBackend::enrollFingerprintAsync(const QString& user, const QString&
     return;
   }
 
-  const QString exe = QStandardPaths::findExecutable(QStringLiteral("fprintd-enroll"));
-  if (exe.isEmpty()) {
-    if (onDone) onDone(false, QStringLiteral("fprintd-enroll is not installed"));
+  cancelFingerprintEnroll();
+
+  auto* sec = security();
+  if (!sec) {
+    if (onDone) onDone(false, QStringLiteral("Fingerprint service is unavailable"));
     return;
   }
 
-  cancelFingerprintEnroll();
-
-  auto* proc = new QProcess(this);
-  m_fprintProc = proc;
   auto doneFlag = std::make_shared<bool>(false);
-  auto stdoutBuf = std::make_shared<QByteArray>();
-  auto stderrBuf = std::make_shared<QString>();
+  m_fprintProgConn = connect(sec, &SecurityBridge::fingerprintEnrollProgress, this,
+                             [onProgress = std::move(onProgress)](const QString& stage, bool) {
+                               if (!stage.isEmpty() && onProgress) onProgress(stage);
+                             });
+  m_fprintDoneConn = connect(sec, &SecurityBridge::operationFinished, this,
+                             [this, doneFlag, onDone = std::move(onDone)](const QString& op, bool ok,
+                                                                          const QString& err) mutable {
+                               if (op != QLatin1String("enrollFingerprint") || *doneFlag) return;
+                               *doneFlag = true;
+                               clearConnection(m_fprintProgConn);
+                               clearConnection(m_fprintDoneConn);
+                               if (onDone) onDone(ok, err);
+                             });
 
-  auto emitLines = [stdoutBuf, onProgress](const QByteArray& chunk) {
-    stdoutBuf->append(chunk);
-    while (true) {
-      const qsizetype nl = stdoutBuf->indexOf('\n');
-      if (nl < 0) break;
-      const QString line = QString::fromUtf8(stdoutBuf->left(nl)).trimmed();
-      stdoutBuf->remove(0, nl + 1);
-      if (!line.isEmpty() && onProgress) onProgress(line);
-    }
-  };
-
-  connect(proc, &QProcess::readyReadStandardOutput, this, [proc, emitLines]() {
-    emitLines(proc->readAllStandardOutput());
-  });
-  connect(proc, &QProcess::readyReadStandardError, this, [proc, stderrBuf, emitLines]() {
-    const QByteArray errChunk = proc->readAllStandardError();
-    stderrBuf->append(QString::fromUtf8(errChunk));
-    emitLines(errChunk);
-  });
-  connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-          [this, proc, doneFlag, stdoutBuf, stderrBuf, onProgress, onDone](int code, QProcess::ExitStatus status) mutable {
-            if (*doneFlag) return;
-            *doneFlag = true;
-            if (m_fprintProc == proc) m_fprintProc = nullptr;
-            if (!stdoutBuf->isEmpty()) {
-              const QString rem = QString::fromUtf8(*stdoutBuf).trimmed();
-              stdoutBuf->clear();
-              if (!rem.isEmpty() && onProgress) onProgress(rem);
-            }
-            const bool ok = (status == QProcess::NormalExit && code == 0);
-            const QString err = ok ? QString()
-                                   : (stderrBuf->trimmed().isEmpty()
-                                          ? QStringLiteral("Fingerprint enrollment did not complete")
-                                          : stderrBuf->trimmed());
-            proc->deleteLater();
-            if (onDone) onDone(ok, err);
-          });
-  connect(proc, &QProcess::errorOccurred, this,
-          [this, proc, doneFlag, onDone](QProcess::ProcessError errCode) mutable {
-            if (errCode != QProcess::FailedToStart || *doneFlag) return;
-            *doneFlag = true;
-            if (m_fprintProc == proc) m_fprintProc = nullptr;
-            const QString err = proc->errorString();
-            proc->deleteLater();
-            if (onDone) onDone(false, err);
-          });
-
-  QStringList args = {QStringLiteral("-f"), cleanFinger};
-  if (!cleanUser.isEmpty()) args << cleanUser;
-  proc->start(exe, args);
+  sec->enrollFingerprint(cleanUser, cleanFinger);
 }
 
 // Printers
@@ -2543,7 +2564,9 @@ void SettingsBackend::discoverPrintersAsync(std::function<void(const QVariantLis
   runAsync(
       []() {
         QVariantList devices;
-        const ProcessResult res = runProcessSync(QStringLiteral("lpinfo"), {QStringLiteral("-v")}, 15000);
+        const QString lpinfoExe = findSystemExecutable(QStringLiteral("lpinfo"));
+        if (lpinfoExe.isEmpty()) return devices;
+        const ProcessResult res = runProcessSync(lpinfoExe, {QStringLiteral("-v")}, 15000);
         if (res.ok()) {
           const QStringList lines = res.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
           std::set<std::string> seenUris;
@@ -2582,13 +2605,62 @@ void SettingsBackend::addPrinterAsync(const QString& name, const QString& uri, c
 
   runAsync(
       [cleanName, cleanUri, cleanDriver]() -> std::pair<bool, QString> {
+        // Prefer cups-pk-helper D-Bus (private bus connection for thread safety).
+        static std::atomic<quint64> busSeq{1};
+        const QString busName =
+            QStringLiteral("lerp-cups-pk-%1").arg(busSeq.fetch_add(1, std::memory_order_relaxed));
+        QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SystemBus, busName);
+        struct BusCloser {
+          QString name;
+          ~BusCloser() { QDBusConnection::disconnectFromBus(name); }
+        } closeBus{busName};
+
+        auto callCupsPkHelper = [&bus](const QString& method, const QVariantList& args,
+                                       QDBusMessage* replyOut) -> bool {
+          if (!bus.isConnected()) return false;
+          QDBusMessage msg = QDBusMessage::createMethodCall(
+              QStringLiteral("org.opensuse.CupsPkHelper.Mechanism"), QStringLiteral("/"),
+              QStringLiteral("org.opensuse.CupsPkHelper.Mechanism"), method);
+          msg.setInteractiveAuthorizationAllowed(true);
+          msg.setArguments(args);
+          const QDBusMessage reply = bus.call(msg, QDBus::Block, 60000);
+          if (replyOut) *replyOut = reply;
+          return reply.type() == QDBusMessage::ReplyMessage;
+        };
+
+        QDBusMessage addReply;
+        if (callCupsPkHelper(QStringLiteral("PrinterAdd"),
+                             {cleanName, cleanUri, cleanDriver, QString(), QString()}, &addReply)) {
+          const QString errStr = addReply.arguments().value(0).toString().trimmed();
+          if (errStr.isEmpty()) {
+            callCupsPkHelper(QStringLiteral("PrinterSetAcceptJobs"), {cleanName, true, QString()}, nullptr);
+            callCupsPkHelper(QStringLiteral("PrinterSetEnabled"), {cleanName, true}, nullptr);
+            return {true, QString()};
+          }
+          return {false, errStr};
+        }
+
+        const QString dbusErr = addReply.errorName();
+        const bool helperUnavailable = dbusErr.isEmpty() ||
+                                       dbusErr == QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown") ||
+                                       dbusErr == QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner") ||
+                                       dbusErr == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod");
+        if (!helperUnavailable) {
+          const QString msg = addReply.errorMessage().trimmed();
+          return {false, msg.isEmpty() ? QStringLiteral("Could not add printer") : msg};
+        }
+
+        // Fallback when cups-pk-helper is not installed (e.g. Arch): use lpadmin (/usr/sbin or /sbin).
+        const QString lpadminExe = findSystemExecutable(QStringLiteral("lpadmin"));
+        if (lpadminExe.isEmpty()) {
+          return {false, QStringLiteral("Printer setup requires cups-pk-helper or lpadmin")};
+        }
         const QStringList args = {QStringLiteral("-p"), cleanName, QStringLiteral("-E"),
                                   QStringLiteral("-v"), cleanUri, QStringLiteral("-m"), cleanDriver};
-        ProcessResult res = runProcessSync(QStringLiteral("lpadmin"), args, 15000);
+        ProcessResult res = runProcessSync(lpadminExe, args, 15000);
         if (!res.ok() && isCupsAuthError(res.stderrText)) {
           const QString pkexecExe = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-          const QString lpadminExe = QStandardPaths::findExecutable(QStringLiteral("lpadmin"));
-          if (!pkexecExe.isEmpty() && !lpadminExe.isEmpty()) {
+          if (!pkexecExe.isEmpty()) {
             QStringList pkArgs = {lpadminExe};
             pkArgs.append(args);
             res = runProcessSync(pkexecExe, pkArgs, 45000);

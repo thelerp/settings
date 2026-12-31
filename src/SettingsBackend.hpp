@@ -372,7 +372,8 @@ private:
   LerpReleaseManager* m_lerpRelease = nullptr;
   ShortcutsBridge* m_shortcuts = nullptr;
   GSettingsBridge* m_gsettings = nullptr;
-  QPointer<QProcess> m_fprintProc;
+  QMetaObject::Connection m_fprintProgConn;
+  QMetaObject::Connection m_fprintDoneConn;
 
   mutable std::vector<InstalledAppInfo> m_cachedApps;
   mutable bool m_appsScanned = false;
